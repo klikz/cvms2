@@ -448,7 +448,7 @@
       if (cam.online) {
         players.set(cam.id, new CVMS.Player(n, { cameraId: cam.id, profile: "sub", codec: codec }));
       } else {
-        const img = el("img", { alt: "", src: "/api/cameras/" + cam.id + "/snapshot?profile=sub" });
+        const img = el("img", { alt: "", src: "/api/cameras/" + cam.id + "/snapshot?profile=sub&preview=1" });
         img.onerror = () => img.remove();
         img.style.opacity = ".35";
         n.prepend(img);

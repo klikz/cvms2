@@ -155,6 +155,7 @@
   CVMS.api = async function (path, opts) {
     opts = opts || {};
     const init = { method: opts.method || "GET", headers: {}, credentials: "same-origin" };
+    if (opts.signal) init.signal = opts.signal;
     if (opts.body !== undefined) {
       init.headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(opts.body);
@@ -163,7 +164,9 @@
     try {
       r = await fetch(path, init);
     } catch (e) {
-      throw new Error(t("err.network"));
+      const err = new Error(t("err.network"));
+      if (e && e.name === "AbortError") err.aborted = true;
+      throw err;
     }
     let data = null;
     const ct = r.headers.get("Content-Type") || "";

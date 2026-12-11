@@ -14,6 +14,28 @@
   function noH265() { try { return sessionStorage.getItem(H265_KEY) === "1"; } catch (e) { return false; } }
   function setNoH265(v) { try { if (v) sessionStorage.setItem(H265_KEY, "1"); else sessionStorage.removeItem(H265_KEY); } catch (e) { /* ignore */ } }
 
+  // Browsers allow only 6 parallel HTTP/1.1 requests per host. Snapshots can
+  // take seconds (the client grabs a frame from the camera), so a grid of
+  // tiles loading them all at once would queue the WebRTC offers behind them
+  // and leave tiles on "Connecting...". Load at most SNAP_MAX at a time.
+  const SNAP_MAX = 2;
+  const snapQueue = [];
+  let snapActive = 0;
+  function snapPump() {
+    while (snapActive < SNAP_MAX && snapQueue.length) {
+      const job = snapQueue.shift();
+      snapActive++;
+      let finished = false;
+      const done = () => { if (finished) return; finished = true; clearTimeout(guard); snapActive--; snapPump(); };
+      const guard = setTimeout(done, 10000);
+      job(done);
+    }
+  }
+  function queueSnapshot(job) { snapQueue.push(job); snapPump(); }
+
+  const OFFER_TIMEOUT = 12000; // POST /webrtc
+  const LOADING_TIMEOUT = 40000; // longest "Connecting..." before a fresh attempt
+
   class Player {
     /* box: element (tile or viewer body). opts: {cameraId, profile, onState(state, info)} */
     constructor(box, opts) {
@@ -25,6 +47,7 @@
       this.snap = null;
       this.stopped = true;
       this.retryTimer = null;
+      this.loadTimer = null;
       this.gen = 0;
     }
 
@@ -34,15 +57,21 @@
       if (!this.video.isConnected) this.box.prepend(this.video);
       if (!this.state.isConnected) this.box.appendChild(this.state);
       this.video.style.visibility = "hidden";
-      this.showSnapshot();
+      // connect first: the snapshot is only a placeholder and must not delay it
       this.connect(preferMSE() ? "mse" : "webrtc");
+      this.loadSnapshot();
     }
 
     stop() {
       this.stopped = true;
       this.gen++;
       clearTimeout(this.retryTimer);
+      this.clearLoadTimer();
       this.teardown();
+      // do not leave a "Connecting..." spinner on a player that is not running
+      this.kind = "stopped";
+      CVMS.clear(this.state);
+      this.state.style.display = "none";
       this.video.removeAttribute("src");
       this.video.srcObject = null;
       try { this.video.load(); } catch (e) { /* ignore */ }
@@ -55,8 +84,20 @@
       if (this.snap) this.snap.remove();
     }
 
+    clearLoadTimer() { clearTimeout(this.loadTimer); this.loadTimer = null; }
+
     setState(kind, text) {
       this.kind = kind;
+      if (kind === "playing") this.clearLoadTimer();
+      else if (kind === "loading" && !this.loadTimer && !this.stopped) {
+        // safety net: whatever got stuck (a request that never returns, a
+        // stream that never starts), start over instead of spinning forever
+        this.loadTimer = setTimeout(() => {
+          this.loadTimer = null;
+          if (this.stopped || this.kind === "playing") return;
+          this.retry(1000);
+        }, LOADING_TIMEOUT);
+      }
       CVMS.clear(this.state);
       if (kind === "loading") this.state.append(el("div", null, el("div", { class: "spinner" }), el("div", null, text || t("player.connecting"))));
       else if (kind === "error") this.state.append(el("div", null, text));
@@ -65,15 +106,20 @@
       if (this.opts.onState) this.opts.onState(kind, this.info || {});
     }
 
-    showSnapshot() {
+    loadSnapshot() {
       if (!this.snap) {
         this.snap = el("img", { alt: "" });
-        this.snap.onerror = () => { this.snap.style.visibility = "hidden"; };
-        this.snap.onload = () => { this.snap.style.visibility = "visible"; };
+        this.snap.style.visibility = "hidden";
         this.box.prepend(this.snap);
       }
-      this.snap.src = "/api/cameras/" + this.opts.cameraId + "/snapshot?profile=sub&_=" + Date.now();
-      this.setState("loading");
+      const snap = this.snap;
+      queueSnapshot((done) => {
+        // already playing or stopped: the placeholder is not needed
+        if (this.stopped || this.kind === "playing" || snap !== this.snap) { done(); return; }
+        snap.onerror = () => { snap.style.visibility = "hidden"; done(); };
+        snap.onload = () => { snap.style.visibility = "visible"; done(); };
+        snap.src = "/api/cameras/" + this.opts.cameraId + "/snapshot?profile=sub&preview=1&_=" + Date.now();
+      });
     }
 
     teardown() {
@@ -116,6 +162,7 @@
 
     async connect(transport) {
       const gen = ++this.gen;
+      this.clearLoadTimer(); // the watchdog times each attempt
       this.setState("loading");
       this.video.onplaying = () => { if (gen === this.gen) this.onPlaying(); };
       if (transport === "mse") return this.connectMSE(gen);
@@ -153,16 +200,21 @@
           else { this.setState("loading", t("player.reconnecting")); this.retry(2000); }
         }
       };
+      const abort = new AbortController();
+      const abortTimer = setTimeout(() => abort.abort(), OFFER_TIMEOUT);
       try {
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
-        const res = await CVMS.api("/api/cameras/" + this.opts.cameraId + "/webrtc?profile=" + this.opts.profile + (noH265() ? "&codec=h264" : ""), { method: "POST", body: { sdp: offer.sdp } });
+        const res = await CVMS.api("/api/cameras/" + this.opts.cameraId + "/webrtc?profile=" + this.opts.profile + (noH265() ? "&codec=h264" : ""), { method: "POST", body: { sdp: offer.sdp }, signal: abort.signal });
+        clearTimeout(abortTimer);
         if (gen !== this.gen) return;
         this.info = { codec: res.codec, transcoded: res.transcoded, delivered: res.delivered };
         await pc.setRemoteDescription({ type: "answer", sdp: res.sdp });
       } catch (e) {
+        clearTimeout(abortTimer);
         if (gen !== this.gen) return;
-        if (e.status === 401 || e.status === 403 || e.status === 404) { this.setState("error", e.message); return; }
+        if (e.status === 401 || e.status === 403 || e.status === 404) { this.clearLoadTimer(); this.setState("error", e.message); return; }
+        if (e.aborted) { this.retry(2000); return; } // offer timed out: try again
         this.setState("error", e.message);
         this.retry(5000);
         return;
@@ -175,7 +227,7 @@
     }
 
     connectMSE(gen) {
-      if (!MS) { this.setState("error", t("player.unsupported")); return; }
+      if (!MS) { this.clearLoadTimer(); this.setState("error", t("player.unsupported")); return; }
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
       const wantH265 = !noH265() && MS.isTypeSupported('video/mp4; codecs="hvc1.1.6.L93.B0"');
       const ws = new WebSocket(proto + "//" + location.host + "/api/cameras/" + this.opts.cameraId + "/mse?profile=" + this.opts.profile + "&codec=" + (wantH265 ? "h265" : "h264"));
@@ -193,7 +245,7 @@
           this.info = { transport: "mse", delivered: isH265 ? "h265" : "h264", codec: isH265 ? "h265" : this.opts.codec, transcoded: !isH265 && this.opts.codec === "h265" };
           if (!MS.isTypeSupported(mime)) {
             if (isH265) { setNoH265(true); ws.onclose = null; ws.close(); this.retry(100, "mse"); return; }
-            this.setState("error", t("player.unsupported")); ws.close(); return;
+            this.clearLoadTimer(); this.setState("error", t("player.unsupported")); ws.onclose = null; ws.close(); return;
           }
           this.watchFrames(gen);
           const ms = new MS();

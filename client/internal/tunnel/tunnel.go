@@ -62,16 +62,46 @@ type Tunnel struct {
 
 	transcodes atomic.Int32
 	forced     atomic.Int32 // running "force H.264" transcodes
+
+	// camera online changes waiting to be sent (latest per camera); sent by
+	// one goroutine so the status checker and stream readers never block
+	statusMu   sync.Mutex
+	statusPend map[string]bool
+	statusKick chan struct{}
 }
 
 // New creates the tunnel.
 func New(store *config.Store, cams *cameras.Manager, version string) *Tunnel {
-	t := &Tunnel{store: store, cams: cams, version: version, reset: make(chan struct{}, 1), streams: map[uint32]context.CancelFunc{}}
+	t := &Tunnel{store: store, cams: cams, version: version, reset: make(chan struct{}, 1), streams: map[uint32]context.CancelFunc{},
+		statusPend: map[string]bool{}, statusKick: make(chan struct{}, 1)}
 	t.status.State = StateDisconnected
-	cams.OnStatusChange(func(id string, online bool) {
-		t.sendJSON(protocol.TypeCameraStatus, protocol.CameraStatus{ID: id, Online: online})
-	})
+	cams.OnStatusChange(t.queueCameraStatus)
+	go t.statusSender()
 	return t
+}
+
+// queueCameraStatus is called from the status checker and from stream
+// readers (MarkAlive): it must never block them.
+func (t *Tunnel) queueCameraStatus(id string, online bool) {
+	t.statusMu.Lock()
+	t.statusPend[id] = online
+	t.statusMu.Unlock()
+	select {
+	case t.statusKick <- struct{}{}:
+	default:
+	}
+}
+
+func (t *Tunnel) statusSender() {
+	for range t.statusKick {
+		t.statusMu.Lock()
+		pend := t.statusPend
+		t.statusPend = map[string]bool{}
+		t.statusMu.Unlock()
+		for id, online := range pend {
+			t.sendJSON(protocol.TypeCameraStatus, protocol.CameraStatus{ID: id, Online: online})
+		}
+	}
 }
 
 // Status returns the current status.
@@ -204,7 +234,7 @@ func (t *Tunnel) session(ctx context.Context, cfg config.Config) error {
 	if err != nil {
 		return fmt.Errorf("connect: %w", err)
 	}
-	c := &conn{ws: ws, ctrl: make(chan []byte, 256), media: make(chan []byte, 600), done: make(chan struct{})}
+	c := &conn{ws: ws, ctrl: make(chan []byte, 256), media: make(chan []byte, 2000), done: make(chan struct{})}
 	go c.writer()
 	defer c.close()
 	go func() {
@@ -380,6 +410,14 @@ func (t *Tunnel) pushStream(ctx context.Context, c *conn, m protocol.StreamStart
 			return err
 		}
 		codec = res.Codec
+		// remember it: no probe on the next start, and the server (and so
+		// the browser) learns the real codec
+		if changed, err := t.store.SetStreamCodec(cam.ID, m.Profile, res.Codec, res.Width, res.Height); err != nil {
+			log.Printf("save probed codec of %s: %v", cam.Name, err)
+		} else if changed {
+			log.Printf("camera %s %s: detected %s %dx%d", cam.Name, m.Profile, res.Codec, res.Width, res.Height)
+			t.CamerasChanged()
+		}
 		if codec != protocol.CodecH264 && codec != protocol.CodecH265 {
 			// MJPEG/MPEG4 etc.: always convert to H.264
 			codec = "other"
@@ -512,6 +550,12 @@ func (t *Tunnel) runFFmpeg(ctx context.Context, c *conn, m protocol.StreamStart,
 	r := media.NewAUReader(stdout, outCodec)
 	needKey := true
 	var lastAlive time.Time
+	params := media.ParamCache{Codec: outCodec}
+	var (
+		dropped     int
+		lastDropLog time.Time
+	)
+	defer t.cams.ClearKeyframe(cam.ID, m.Profile)
 	for {
 		au, err := r.Next()
 		if err != nil {
@@ -524,12 +568,25 @@ func (t *Tunnel) runFFmpeg(ctx context.Context, c *conn, m protocol.StreamStart,
 			t.cams.MarkAlive(cam.ID)
 		}
 		key := media.IsKeyframe(outCodec, au)
+		if outCodec == protocol.CodecH264 || outCodec == protocol.CodecH265 {
+			params.Update(au)
+			if key {
+				// snapshots are served from this instead of a new camera session
+				t.cams.SetKeyframe(cam.ID, m.Profile, outCodec, media.JoinAnnexB(params.Fix(au)))
+			}
+		}
 		if needKey && !key {
 			continue
 		}
 		frame := protocol.EncodeBin(protocol.BinVideo, m.StreamID, time.Now().UnixMicro(), media.JoinAnnexB(au))
 		if !c.sendMedia(frame) {
 			needKey = true // queue full: skip until the next keyframe
+			dropped++
+			if time.Since(lastDropLog) > time.Minute {
+				lastDropLog = time.Now()
+				log.Printf("stream %d: %s %s: send queue full, %d frames dropped (link to server too slow?)", m.StreamID, cam.Name, m.Profile, dropped)
+				dropped = 0
+			}
 			continue
 		}
 		needKey = false
@@ -577,10 +634,16 @@ type conn struct {
 	ws    *websocket.Conn
 	ctrl  chan []byte // text JSON or prebuilt binary control frames
 	media chan []byte
-	done  chan struct{}
-	once  sync.Once
-	wmu   sync.Mutex
+	// queued bytes in media: the limit is in bytes, so a burst of large main
+	// keyframes cannot crowd out every small sub frame
+	queued atomic.Int64
+	done   chan struct{}
+	once   sync.Once
+	wmu    sync.Mutex
 }
+
+// mediaQueueBytes bounds the video waiting to be sent (about 4 s at 32 Mbit/s).
+const mediaQueueBytes = 16 << 20
 
 func (c *conn) close() {
 	c.once.Do(func() {
@@ -613,14 +676,19 @@ func (c *conn) sendCtrlBin(b []byte) {
 
 // sendMedia queues a video frame; returns false if the queue is full.
 func (c *conn) sendMedia(b []byte) bool {
+	n := int64(len(b))
+	if c.queued.Add(n) > mediaQueueBytes {
+		c.queued.Add(-n)
+		return false
+	}
 	select {
 	case c.media <- b:
 		return true
 	case <-c.done:
-		return false
 	default:
-		return false
 	}
+	c.queued.Add(-n)
+	return false
 }
 
 func (c *conn) sendRaw(typ int, data []byte) {
@@ -660,6 +728,7 @@ func (c *conn) writer() {
 				return
 			}
 		case b := <-c.media:
+			c.queued.Add(-int64(len(b)))
 			if c.write(websocket.BinaryMessage, b) != nil {
 				c.close()
 				return

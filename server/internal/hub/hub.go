@@ -128,6 +128,14 @@ func (h *Hub) Run(ctx context.Context) {
 	}
 }
 
+// Stale limits: before the first frame the client may need to probe the
+// codec, open RTSP and wait for a keyframe, which can take well over 20 s
+// on some cameras; restarting earlier would loop forever.
+const (
+	staleAfter      = 20 * time.Second
+	firstFrameAfter = 45 * time.Second
+)
+
 func (h *Hub) watchdog() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -135,15 +143,26 @@ func (h *Hub) watchdog() {
 	for _, s := range h.streams {
 		s.mu.Lock()
 		n := len(s.viewers)
-		running := s.run != nil
-		stale := running && now.Sub(s.lastFrame) > 20*time.Second
+		r := s.run
+		running := r != nil
+		limit := staleAfter
+		if !s.gotFirst {
+			limit = firstFrameAfter
+		}
+		stale := running && now.Sub(s.lastFrame) > limit
 		retry := !running && now.Sub(s.lastAttempt) >= 5*time.Second
+		// H.264 viewers of an H.265 run depend on the server transcoder:
+		// replace it when it stopped producing frames
+		if n > 0 && running && !stale && r.tc != nil && s.gotFirst && now.Sub(s.last264) > staleAfter {
+			log.Printf("stream cam=%d %s: transcoder produced no frames, restarting it", s.key.cam, s.key.profile)
+			h.restartTranscoderLocked(s)
+		}
 		s.mu.Unlock()
 		if n == 0 {
 			continue
 		}
 		if stale {
-			log.Printf("stream cam=%d %s: no data, restarting", s.key.cam, s.key.profile)
+			log.Printf("stream cam=%d %s: no data for %s, restarting", s.key.cam, s.key.profile, now.Sub(s.lastFrame).Round(time.Second))
 			h.stopLocked(s, true)
 		} else if retry {
 			h.startLocked(s)
@@ -246,35 +265,65 @@ func (h *Hub) Delete(clientID int64) error {
 
 // ---------------------------------------------------------------- snapshots
 
-// Snapshot returns a JPEG of the camera, from cache when fresh.
-func (h *Hub) Snapshot(ctx context.Context, cam *db.Camera, profile string) ([]byte, error) {
+// Snapshot returns a JPEG of the camera, from cache when fresh. preview is
+// for grid placeholders: an older cached image is returned at once (and
+// refreshed in the background), and the wait is short, so slow cameras do
+// not tie up the browser's few HTTP connections.
+func (h *Hub) Snapshot(ctx context.Context, cam *db.Camera, profile string, preview bool) ([]byte, error) {
 	if profile != protocol.ProfileMain {
 		profile = protocol.ProfileSub
 	}
 	key := fmt.Sprintf("%d/%s", cam.ID, profile)
 	fresh := time.Duration(h.cfg.SnapshotCacheSeconds) * time.Second
 	h.mu.Lock()
-	if e, ok := h.snapCache[key]; ok && time.Since(e.at) < fresh {
+	e, cached := h.snapCache[key]
+	if cached && time.Since(e.at) < fresh {
 		h.mu.Unlock()
 		return e.data, nil
 	}
-	if call := h.snapInflight[key]; call != nil {
-		h.mu.Unlock()
-		select {
-		case <-call.done:
-			return call.data, call.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+	call := h.snapInflight[key]
+	if call == nil {
+		call = h.startSnapshotLocked(cam, profile, key)
 	}
-	c := h.conns[cam.ClientID]
-	if c == nil || c.status != protocol.StatusApproved {
-		if e, ok := h.snapCache[key]; ok {
-			h.mu.Unlock()
+	h.mu.Unlock()
+	if call == nil { // client offline
+		if cached {
 			return e.data, nil
 		}
-		h.mu.Unlock()
 		return nil, ErrClientOffline
+	}
+	if preview && cached {
+		return e.data, nil // stale but instant; the refresh runs on
+	}
+	wait := snapshotTimeout
+	if preview {
+		wait = previewTimeout
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-call.done:
+		return call.data, call.err
+	case <-timer.C:
+		return nil, ErrTimeout
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+const (
+	snapshotTimeout = 20 * time.Second
+	previewTimeout  = 6 * time.Second
+)
+
+// startSnapshotLocked asks the client for a snapshot. The request finishes
+// in the background, independent of the HTTP request that started it, so a
+// caller that gives up early still fills the cache. Returns nil if the
+// client is not connected. Requires hub.mu.
+func (h *Hub) startSnapshotLocked(cam *db.Camera, profile, key string) *snapCall {
+	c := h.conns[cam.ClientID]
+	if c == nil || c.status != protocol.StatusApproved {
+		return nil
 	}
 	id := h.newIDLocked()
 	ch := make(chan snapResult, 1)
@@ -282,31 +331,28 @@ func (h *Hub) Snapshot(ctx context.Context, cam *db.Camera, profile string) ([]b
 	call := &snapCall{done: make(chan struct{})}
 	h.snapInflight[key] = call
 	c.sendJSON(protocol.TypeSnapshotReq, protocol.SnapshotReq{ReqID: id, CameraID: cam.CamUID, Profile: profile})
-	h.mu.Unlock()
-
-	var res snapResult
-	timer := time.NewTimer(20 * time.Second)
-	select {
-	case res = <-ch:
-	case <-timer.C:
-		res.err = ErrTimeout
-	case <-ctx.Done():
-		res.err = ctx.Err()
-	}
-	timer.Stop()
-
-	h.mu.Lock()
-	delete(h.snaps, id)
-	delete(h.snapInflight, key)
-	if res.err == nil {
-		h.snapCache[key] = snapEntry{data: res.data, at: time.Now()}
-	} else if e, ok := h.snapCache[key]; ok {
-		res = snapResult{data: e.data}
-	}
-	h.mu.Unlock()
-	call.data, call.err = res.data, res.err
-	close(call.done)
-	return res.data, res.err
+	go func() {
+		var res snapResult
+		timer := time.NewTimer(snapshotTimeout)
+		select {
+		case res = <-ch:
+		case <-timer.C:
+			res.err = ErrTimeout
+		}
+		timer.Stop()
+		h.mu.Lock()
+		delete(h.snaps, id)
+		delete(h.snapInflight, key)
+		if res.err == nil {
+			h.snapCache[key] = snapEntry{data: res.data, at: time.Now()}
+		} else if e, ok := h.snapCache[key]; ok {
+			res = snapResult{data: e.data}
+		}
+		h.mu.Unlock()
+		call.data, call.err = res.data, res.err
+		close(call.done)
+	}()
+	return call
 }
 
 func (h *Hub) resolveSnapshot(id uint32, data []byte, err error) {

@@ -2,6 +2,7 @@ package hub
 
 import (
 	"encoding/json"
+	"os/exec"
 	"testing"
 	"time"
 
@@ -139,4 +140,75 @@ func TestLimitedClientStream(t *testing.T) {
 	if v2.s.needTranscodeLocked(v2.s.run) || v2.s.run.tcStarting {
 		t.Fatal("no server transcoder expected")
 	}
+}
+
+// A transcoder whose ffmpeg dies must be replaced; otherwise H.264 viewers
+// of an H.265 camera wait forever while the run itself looks healthy.
+func TestCrashedTranscoderIsRestarted(t *testing.T) {
+	falseBin, err := exec.LookPath("false")
+	if err != nil {
+		t.Skip("no false binary")
+	}
+	old := transcoderRetry
+	transcoderRetry = 50 * time.Millisecond
+	defer func() { transcoderRetry = old }()
+
+	h, c := testHub(t, "server")
+	h.ffmpeg = falseBin // exits at once, like a crashing ffmpeg
+	v, _ := h.Subscribe(h265Cam(), "sub", false)
+	st := nextStart(t, c)
+	h.onStreamInfo(c, protocol.StreamInfoMsg{StreamID: st.StreamID, Codec: "h265"})
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		v.s.mu.Lock()
+		starts := v.s.run.tcStarts
+		lastErr := v.s.lastErr
+		v.s.mu.Unlock()
+		if starts >= 3 {
+			if lastErr == "" {
+				t.Fatal("the crash should be reported in lastErr")
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("transcoder was not restarted after crashing (starts=%d)", starts)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	h.Unsubscribe(v)
+	time.Sleep(150 * time.Millisecond)
+	v.s.mu.Lock()
+	defer v.s.mu.Unlock()
+	if v.s.run != nil && (v.s.run.tc != nil || v.s.run.tcStarting) {
+		t.Fatal("no transcoder restarts once the H.264 viewer left")
+	}
+}
+
+// Before the first frame the watchdog waits longer (probe + RTSP + keyframe).
+func TestWatchdogFirstFrameGrace(t *testing.T) {
+	h, c := testHub(t, "server")
+	cam := h265Cam()
+	cam.Sub.Codec = "h264"
+	v, _ := h.Subscribe(cam, "sub", false)
+	st := nextStart(t, c)
+
+	v.s.mu.Lock()
+	v.s.lastFrame = time.Now().Add(-30 * time.Second) // 30 s without a first frame
+	v.s.mu.Unlock()
+	h.watchdog()
+	if v.s.run == nil || v.s.run.id != st.StreamID {
+		t.Fatal("run restarted before the first-frame limit")
+	}
+
+	h.onStreamInfo(c, protocol.StreamInfoMsg{StreamID: st.StreamID, Codec: "h264"})
+	h.onVideo(c, protocol.BinFrame{Type: protocol.BinVideo, ID: st.StreamID, TS: 1, Payload: media.JoinAnnexB(media.AU{{0x67, 1}, {0x68, 1}, {0x65, 1}})})
+	v.s.mu.Lock()
+	v.s.lastFrame = time.Now().Add(-30 * time.Second) // frames stopped after the first
+	v.s.mu.Unlock()
+	h.watchdog()
+	if v.s.run != nil {
+		t.Fatal("run should be stopped once frames stop after the first one")
+	}
+	h.Unsubscribe(v)
 }

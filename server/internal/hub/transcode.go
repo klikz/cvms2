@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"cvms/shared/ffmpegx"
 	"cvms/shared/media"
@@ -20,10 +21,13 @@ type transcoder struct {
 	in     chan []byte
 	once   sync.Once
 	gotKey bool // only touched by the writer of Write
+	dead   atomic.Bool
 }
 
 // newTranscoder starts ffmpeg. out is called for every H.264 access unit.
-func newTranscoder(ffmpeg string, pipe ffmpegx.Pipeline, out func(media.AU)) (*transcoder, error) {
+// onExit, if set, is called once when ffmpeg exits on its own (not after
+// Close), with its error output.
+func newTranscoder(ffmpeg string, pipe ffmpegx.Pipeline, out func(media.AU), onExit func(msg string)) (*transcoder, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin"}
 	args = append(args, pipe.TranscodeInputArgs()...)
@@ -84,11 +88,24 @@ func newTranscoder(ffmpeg string, pipe ffmpegx.Pipeline, out func(media.AU)) (*t
 			}
 			out(au)
 		}
-		_ = cmd.Wait()
-		if s := strings.TrimSpace(stderr.String()); s != "" && ctx.Err() == nil {
-			log.Printf("transcoder (%s): %s", pipe.Name, s)
-		}
+		werr := cmd.Wait()
+		closed := ctx.Err() != nil
+		t.dead.Store(true)
 		cancel()
+		if closed {
+			return
+		}
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" && werr != nil {
+			msg = werr.Error()
+		}
+		if msg == "" {
+			msg = "ffmpeg exited"
+		}
+		log.Printf("transcoder (%s) exited: %s", pipe.Name, msg)
+		if onExit != nil {
+			onExit(msg)
+		}
 	}()
 	return t, nil
 }

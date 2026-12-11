@@ -2,6 +2,7 @@ package hub
 
 import (
 	"log"
+	"sort"
 	"sync"
 	"time"
 
@@ -75,6 +76,8 @@ type run struct {
 	limited    bool   // the client could not transcode and pushes H.265
 	tc         *transcoder
 	tcStarting bool
+	tcStarts   int              // transcoder starts in this run (diagnostics)
+	tcRetryAt  time.Time        // no transcoder start before this (after a crash)
 	inParams   media.ParamCache // H.265 input (conn goroutine only)
 	out264     media.ParamCache // H.264 output (single producer)
 	out265     media.ParamCache // H.265 passthrough (conn goroutine only)
@@ -89,7 +92,9 @@ type stream struct {
 	viewers     map[*Viewer]struct{}
 	n264        int // viewers that want H.264
 	run         *run
-	lastFrame   time.Time
+	lastFrame   time.Time // any frame of the current run (or the run start)
+	last264     time.Time // last H.264 frame delivered (native or transcoded)
+	gotFirst    bool      // the current run delivered a frame
 	lastAttempt time.Time
 	lastErr     string
 	idleTimer   *time.Timer
@@ -242,6 +247,8 @@ func (h *Hub) startLocked(s *stream) {
 	s.mu.Lock()
 	s.run = r
 	s.lastFrame = time.Now()
+	s.last264 = time.Now()
+	s.gotFirst = false
 	s.mu.Unlock()
 	h.byID[r.id] = s
 	c.sendJSON(protocol.TypeStreamStart, protocol.StreamStart{StreamID: r.id, CameraID: s.camUID, Profile: s.key.profile, Codec: s.key.codec})
@@ -280,7 +287,12 @@ func (h *Hub) ensureTranscoderLocked(s *stream) {
 	switch {
 	case need && r.tc == nil && !r.tcStarting:
 		r.tcStarting = true
-		go h.startTranscoder(s, r)
+		if wait := time.Until(r.tcRetryAt); wait > 0 {
+			// ffmpeg crashed a moment ago: do not restart it in a tight loop
+			time.AfterFunc(wait, func() { h.startTranscoder(s, r) })
+		} else {
+			go h.startTranscoder(s, r)
+		}
 	case !need && r.tc != nil:
 		r.tc.Close()
 		r.tc = nil
@@ -302,24 +314,81 @@ func (s *stream) needTranscodeLocked(r *run) bool {
 	return false
 }
 
+// transcoderRetry is the pause before a crashed transcoder is restarted.
+var transcoderRetry = 3 * time.Second
+
 func (h *Hub) startTranscoder(s *stream, r *run) {
+	s.mu.Lock()
+	if s.run != r || !s.needTranscodeLocked(r) {
+		r.tcStarting = false
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
 	pipe := h.Pipeline()
+	var tc *transcoder
+	var tcMu sync.Mutex // tc is assigned after onExit may already run
+	tcMu.Lock()
 	tc, err := newTranscoder(h.ffmpeg, pipe, func(au media.AU) {
 		h.deliver(s, r, protocol.CodecH264, au, time.Now().UnixMicro())
+	}, func(msg string) {
+		tcMu.Lock()
+		dead := tc
+		tcMu.Unlock()
+		h.transcoderExited(s, r, dead, msg)
 	})
+	tcMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r.tcStarting = false
 	if err != nil {
 		log.Printf("transcoder start: %v", err)
 		s.lastErr = "transcoder: " + err.Error()
+		r.tcRetryAt = time.Now().Add(transcoderRetry)
 		return
 	}
 	if s.run != r || !s.needTranscodeLocked(r) {
 		tc.Close()
 		return
 	}
+	r.tcStarts++
+	if tc.dead.Load() { // exited before we got here
+		r.tcRetryAt = time.Now().Add(transcoderRetry)
+		h.ensureTranscoderLocked(s)
+		return
+	}
 	r.tc = tc
+	s.last264 = time.Now() // give the new transcoder time to produce output
+}
+
+// transcoderExited forgets a transcoder whose ffmpeg died, so the next
+// check starts a new one; without this the H.264 viewers would wait
+// forever while the H.265 run looks healthy.
+func (h *Hub) transcoderExited(s *stream, r *run, tc *transcoder, msg string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if tc != nil && r.tc == tc {
+		r.tc = nil
+	}
+	if s.run != r {
+		return
+	}
+	s.lastErr = "transcoder: " + redact.URLs(msg)
+	r.tcRetryAt = time.Now().Add(transcoderRetry)
+	h.ensureTranscoderLocked(s)
+}
+
+// restartTranscoderLocked replaces a transcoder that produces nothing.
+// Requires stream.mu.
+func (h *Hub) restartTranscoderLocked(s *stream) {
+	r := s.run
+	if r == nil || r.tc == nil {
+		return
+	}
+	r.tc.Close()
+	r.tc = nil
+	s.last264 = time.Now()
+	h.ensureTranscoderLocked(s)
 }
 
 func (h *Hub) lookup(c *conn, id uint32) (*stream, *run) {
@@ -419,6 +488,10 @@ func (h *Hub) deliver(s *stream, r *run, codec string, au media.AU, ts int64) {
 		return
 	}
 	s.lastFrame = time.Now()
+	s.gotFirst = true
+	if codec == protocol.CodecH264 {
+		s.last264 = s.lastFrame
+	}
 	for v := range s.viewers {
 		switch {
 		case v.Codec == codec:
@@ -429,4 +502,62 @@ func (h *Hub) deliver(s *stream, r *run, codec string, au media.AU, ts int64) {
 			v.close()
 		}
 	}
+}
+
+// StreamDebug describes one upstream for the admin diagnostics endpoint.
+type StreamDebug struct {
+	CameraID     int64          `json:"camera_id"`
+	ClientID     int64          `json:"client_id"`
+	Profile      string         `json:"profile"`
+	Requested    string         `json:"requested_codec,omitempty"`
+	Running      bool           `json:"running"`
+	Codec        string         `json:"codec,omitempty"`
+	Transcoded   bool           `json:"client_transcoded,omitempty"`
+	Limited      bool           `json:"limited,omitempty"`
+	Viewers      map[string]int `json:"viewers"`
+	GotFirst     bool           `json:"got_first_frame"`
+	LastFrameAge float64        `json:"last_frame_age_s"`
+	Last264Age   float64        `json:"last_h264_age_s,omitempty"`
+	Transcoder   string         `json:"server_transcoder,omitempty"` // running | starting
+	TCStarts     int            `json:"server_transcoder_starts,omitempty"`
+	LastErr      string         `json:"last_error,omitempty"`
+}
+
+// StreamsDebug returns the state of every upstream.
+func (h *Hub) StreamsDebug() []StreamDebug {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := time.Now()
+	out := make([]StreamDebug, 0, len(h.streams))
+	for _, s := range h.streams {
+		s.mu.Lock()
+		d := StreamDebug{CameraID: s.key.cam, ClientID: s.clientID, Profile: s.key.profile, Requested: s.key.codec,
+			Viewers: map[string]int{}, GotFirst: s.gotFirst, LastErr: s.lastErr}
+		for v := range s.viewers {
+			d.Viewers[v.Codec]++
+		}
+		if r := s.run; r != nil {
+			d.Running, d.Codec, d.Transcoded, d.Limited = true, r.codec, r.transcoded, r.limited
+			d.LastFrameAge = now.Sub(s.lastFrame).Round(100 * time.Millisecond).Seconds()
+			if r.codec == protocol.CodecH265 && d.Viewers[protocol.CodecH264] > 0 {
+				d.Last264Age = now.Sub(s.last264).Round(100 * time.Millisecond).Seconds()
+			}
+			switch {
+			case r.tc != nil:
+				d.Transcoder = "running"
+			case r.tcStarting:
+				d.Transcoder = "starting"
+			}
+			d.TCStarts = r.tcStarts
+		}
+		s.mu.Unlock()
+		out = append(out, d)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CameraID != out[j].CameraID {
+			return out[i].CameraID < out[j].CameraID
+		}
+		return out[i].Profile < out[j].Profile
+	})
+	return out
 }

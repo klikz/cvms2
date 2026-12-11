@@ -113,6 +113,7 @@ func (s *Server) Handler() http.Handler {
 				r.Put("/users/{id}", s.handleUserUpdate)
 				r.Delete("/users/{id}", s.handleUserDelete)
 
+				r.Get("/streams", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, s.hub.StreamsDebug()) })
 				r.Get("/audit", s.handleAudit)
 				r.Get("/autostart", s.handleAutostart)
 				r.Put("/autostart", s.handleAutostartSet)

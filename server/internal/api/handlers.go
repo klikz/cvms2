@@ -246,7 +246,7 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	if cam == nil {
 		return
 	}
-	data, err := s.hub.Snapshot(r.Context(), cam, profileParam(r))
+	data, err := s.hub.Snapshot(r.Context(), cam, profileParam(r), r.URL.Query().Get("preview") == "1")
 	if err != nil {
 		code := "snapshot_failed"
 		if errors.Is(err, hub.ErrClientOffline) {

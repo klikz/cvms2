@@ -35,6 +35,7 @@ type Manager struct {
 	fails    map[string]int       // consecutive failed reachability checks
 	alive    map[string]time.Time // last proof of life from a running stream
 	snaps    map[string]snap
+	keys     map[string]keyframe // last keyframe of running streams
 	inflight map[string]*call
 	onChange func(id string, online bool)
 	kick     chan struct{}
@@ -46,6 +47,18 @@ type snap struct {
 	at   time.Time
 	err  error
 }
+
+// keyframe is the latest key access unit (Annex-B, with parameter sets) of a
+// running stream; snapshots are decoded from it without opening another
+// RTSP session on the camera.
+type keyframe struct {
+	codec string
+	data  []byte
+	at    time.Time
+}
+
+// keyframeMaxAge is how old a stream keyframe may be to serve a snapshot.
+const keyframeMaxAge = 10 * time.Second
 
 type call struct {
 	done chan struct{}
@@ -65,6 +78,7 @@ func New(store *config.Store) *Manager {
 		fails:    map[string]int{},
 		alive:    map[string]time.Time{},
 		snaps:    map[string]snap{},
+		keys:     map[string]keyframe{},
 		inflight: map[string]*call{},
 		kick:     make(chan struct{}, 1),
 		sem:      make(chan struct{}, store.Get().SnapshotConcurrency),
@@ -406,19 +420,27 @@ func (m *Manager) Snapshot(ctx context.Context, id, profile string, maxAge time.
 	m.mu.Unlock()
 
 	u, st := cam.StreamURL(profile)
-	if st.SnapshotURL != "" {
+	maxW := 0 // sub: as is
+	switch {
+	case profile == protocol.ProfileMain:
+		maxW = 1920
+	case cam.VirtualSub(m.store.Get().SubFromMain):
+		maxW = config.VirtualSubWidth // sub made from main: keep it small
+	}
+	c.err = errors.New("no snapshot source")
+	// 1. a stream of this camera is running: decode its last keyframe, no
+	// extra connection to the camera (many allow only a few RTSP sessions)
+	if kf, ok := m.freshKeyframe(key); ok {
+		c.data, c.err = m.decodeKeyframe(kf, maxW)
+	}
+	// 2. the camera's HTTP snapshot URL
+	if c.err != nil && st.SnapshotURL != "" {
 		hctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		c.data, c.err = httpSnapshot(hctx, st.SnapshotURL, cam.Username, cam.Password)
 		cancel()
 	}
-	if st.SnapshotURL == "" || c.err != nil {
-		maxW := 0 // sub: as is
-		switch {
-		case profile == protocol.ProfileMain:
-			maxW = 1920
-		case cam.VirtualSub(m.store.Get().SubFromMain):
-			maxW = config.VirtualSubWidth // sub made from main: keep it small
-		}
+	// 3. grab one frame over RTSP
+	if c.err != nil {
 		c.data, c.err = m.grab(u, maxW, st.Codec)
 	}
 
@@ -433,6 +455,64 @@ func (m *Manager) Snapshot(ctx context.Context, id, profile string, maxAge time.
 		m.setOnline(id, true)
 	}
 	return c.data, c.err
+}
+
+// SetKeyframe records the latest keyframe of a running stream (Annex-B, with
+// parameter sets). It is copied at most every 2 seconds.
+func (m *Manager) SetKeyframe(id, profile, codec string, data []byte) {
+	key := id + "/" + profile
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if k, ok := m.keys[key]; ok && time.Since(k.at) < 2*time.Second {
+		return
+	}
+	m.keys[key] = keyframe{codec: codec, data: append([]byte(nil), data...), at: time.Now()}
+}
+
+// ClearKeyframe forgets the keyframe when the stream stops.
+func (m *Manager) ClearKeyframe(id, profile string) {
+	m.mu.Lock()
+	delete(m.keys, id+"/"+profile)
+	m.mu.Unlock()
+}
+
+func (m *Manager) freshKeyframe(key string) (keyframe, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k, ok := m.keys[key]
+	if !ok || time.Since(k.at) > keyframeMaxAge {
+		return keyframe{}, false
+	}
+	return k, true
+}
+
+// decodeKeyframe turns one keyframe into a JPEG with a local ffmpeg.
+func (m *Manager) decodeKeyframe(k keyframe, maxW int) ([]byte, error) {
+	format := "h264"
+	if k.codec == protocol.CodecH265 {
+		format = "hevc"
+	}
+	m.sem <- struct{}{}
+	defer func() { <-m.sem }()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-f", format, "-i", "pipe:0", "-frames:v", "1", "-an"}
+	if maxW > 0 {
+		args = append(args, "-vf", fmt.Sprintf("scale='min(%d,iw)':-2", maxW))
+	}
+	args = append(args, "-q:v", "4", "-f", "image2", "-c:v", "mjpeg", "pipe:1")
+	cmd := exec.CommandContext(ctx, m.ffmpeg, args...)
+	hideWindow(cmd)
+	var out, stderr bytes.Buffer
+	cmd.Stdin = bytes.NewReader(k.data)
+	cmd.Stdout, cmd.Stderr = &out, &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, ffError(err, stderr.String())
+	}
+	if out.Len() < 100 {
+		return nil, errors.New("empty snapshot")
+	}
+	return out.Bytes(), nil
 }
 
 // Pipeline returns the GPU/CPU pipeline used for decoding and transcoding.
@@ -481,6 +561,11 @@ func (m *Manager) Forget(id string) {
 	for k := range m.snaps {
 		if strings.HasPrefix(k, id+"/") {
 			delete(m.snaps, k)
+		}
+	}
+	for k := range m.keys {
+		if strings.HasPrefix(k, id+"/") {
+			delete(m.keys, k)
 		}
 	}
 	delete(m.online, id)

@@ -261,6 +261,44 @@ func (s *Store) Camera(id string) (Camera, bool) {
 	return Camera{}, false
 }
 
+// SetStreamCodec records a probed codec and size for the stream that
+// StreamURL(profile) uses, so it is not probed again and the server learns
+// the real codec. Only h264/h265 are stored. Reports whether anything changed.
+func (s *Store) SetStreamCodec(id, profile, codec string, width, height int) (bool, error) {
+	if codec != protocol.CodecH264 && codec != protocol.CodecH265 {
+		return false, nil
+	}
+	changed := false
+	err := s.Update(func(cfg *Config) error {
+		for i := range cfg.Cameras {
+			c := &cfg.Cameras[i]
+			if c.ID != id {
+				continue
+			}
+			st := &c.Main
+			if profile == protocol.ProfileSub && c.Sub.URL != "" {
+				st = &c.Sub
+			}
+			if st.Codec == codec && (width == 0 || st.Width == width && st.Height == height) {
+				return errUnchanged
+			}
+			st.Codec = codec
+			if width > 0 && height > 0 {
+				st.Width, st.Height = width, height
+			}
+			changed = true
+			return nil
+		}
+		return errUnchanged
+	})
+	if errors.Is(err, errUnchanged) {
+		return false, nil
+	}
+	return changed, err
+}
+
+var errUnchanged = errors.New("unchanged")
+
 func (s *Store) save() error {
 	out := *s.cfg
 	out.Cameras = make([]Camera, len(s.cfg.Cameras))
