@@ -1,11 +1,15 @@
 package cameras
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"cvms/client/internal/config"
+	"cvms/client/internal/secret"
 )
 
 func newTestManager() *Manager {
@@ -94,4 +98,28 @@ func TestRTSPAddrDoublePort(t *testing.T) {
 	if a := rtspAddr(c); a != "10.10.10.40:554" {
 		t.Fatalf("rtspAddr = %q", a)
 	}
+}
+
+// Many camera addresses are dialled in parallel; the results must be
+// collected without racing the loop that starts the dials.
+func TestCheckAllManyAddresses(t *testing.T) {
+	dir := t.TempDir()
+	box, err := secret.Open(filepath.Join(dir, "client.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, _, err := config.Load(filepath.Join(dir, "config.yaml"), box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Update(func(c *config.Config) error {
+		for i := 0; i < 40; i++ {
+			// nothing listens on these ports
+			c.Cameras = append(c.Cameras, config.Camera{ID: fmt.Sprint(i), Enabled: true, Main: config.Stream{URL: fmt.Sprintf("rtsp://127.0.0.1:%d/s", i+1)}})
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	New(store).checkAll(context.Background())
 }

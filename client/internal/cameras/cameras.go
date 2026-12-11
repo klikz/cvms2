@@ -123,21 +123,23 @@ func (m *Manager) checkAll(ctx context.Context) {
 	// Cameras behind one NVR share host:port: dial each address once and
 	// apply the result to all of them, instead of hitting the NVR with many
 	// parallel connections that it may refuse.
-	addrs := map[string]error{}
+	var list []string
+	seen := map[string]bool{}
 	for _, c := range cams {
 		if c.Enabled {
-			if a := rtspAddr(c); a != "" {
-				addrs[a] = nil
+			if a := rtspAddr(c); a != "" && !seen[a] {
+				seen[a] = true
+				list = append(list, a)
 			}
 		}
 	}
+	addrs := map[string]error{} // written by the dials, read after Wait
 	var (
 		wg  sync.WaitGroup
 		rmu sync.Mutex
 		sem = make(chan struct{}, 16)
 	)
-	for a := range addrs {
-		a := a
+	for _, a := range list {
 		wg.Add(1)
 		sem <- struct{}{}
 		go func() {

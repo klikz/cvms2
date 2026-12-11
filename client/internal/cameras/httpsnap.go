@@ -12,7 +12,16 @@ import (
 	"cvms/client/internal/digest"
 )
 
-var snapHTTP = &http.Client{Timeout: 6 * time.Second}
+// Cameras close idle connections with an unsolicited "408 Request Timeout",
+// which net/http logs; drop ours first. The connection is still reused for
+// the authenticated retry.
+var snapHTTP = &http.Client{Timeout: 6 * time.Second, Transport: snapTransport()}
+
+func snapTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.IdleConnTimeout = 2 * time.Second
+	return t
+}
 
 // httpSnapshot fetches a JPEG from a camera HTTP snapshot URL, answering
 // Basic or Digest authentication challenges.
