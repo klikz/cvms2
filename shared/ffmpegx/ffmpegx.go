@@ -170,7 +170,9 @@ func (p Pipeline) EncodeArgsScaled(w, h int) []string {
 	case enc == "libx264":
 		ea = []string{"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-profile:v", "baseline", "-pix_fmt", "yuv420p"}
 	case strings.HasSuffix(enc, "_nvenc"):
-		ea = []string{"-c:v", enc, "-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-bf", "0"}
+		ea = []string{"-c:v", enc, "-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-bf", "0",
+			// without these nvenc uses 2 Mbit/s, too little for main streams
+			"-rc", "vbr", "-cq", "26", "-b:v", "0", "-maxrate", "8M", "-bufsize", "8M"}
 		if p.HWAccel != "cuda" {
 			ea = append(ea, "-pix_fmt", "yuv420p")
 		}

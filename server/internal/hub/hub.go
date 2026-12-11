@@ -185,10 +185,12 @@ func (h *Hub) IsOnline(clientID int64) bool {
 	return h.conns[clientID] != nil
 }
 
-// Approve approves a client and sends it a token if connected.
+// Approve approves a client and sends it a token, now if it is connected,
+// otherwise on its next connection.
 func (h *Hub) Approve(clientID int64) error {
 	tok := db.RandomToken(32)
-	if err := h.db.SetClientStatus(clientID, protocol.StatusApproved, tok); err != nil {
+	err := h.db.SetClientStatus(clientID, protocol.StatusApproved, tok)
+	if err != nil {
 		return err
 	}
 	h.mu.Lock()
@@ -196,8 +198,13 @@ func (h *Hub) Approve(clientID int64) error {
 		c.status = protocol.StatusApproved
 		c.sendJSON(protocol.TypeStatus, protocol.Status{Status: protocol.StatusApproved, Token: tok})
 		h.startClientStreamsLocked(clientID)
+	} else {
+		err = h.db.SetTokenPending(clientID, true)
 	}
 	h.mu.Unlock()
+	if err != nil {
+		return err
+	}
 	h.Events.PublishDebounced("clients")
 	return nil
 }
@@ -440,7 +447,17 @@ func (h *Hub) HandleClientWS(w http.ResponseWriter, r *http.Request, ip string, 
 	c := &conn{h: h, ws: ws, clientID: cl.ID, name: cl.Name, status: cl.Status, out: make(chan outMsg, 512), done: make(chan struct{})}
 	go c.writer()
 
-	if cl.Status == protocol.StatusApproved && hello.Token != cl.Token {
+	status := protocol.Status{}
+	if cl.Status == protocol.StatusApproved && cl.TokenPending {
+		if hello.Token == cl.Token {
+			// Received and saved: from now on a wrong token is refused.
+			if err := h.db.SetTokenPending(cl.ID, false); err != nil {
+				log.Printf("confirm client token: %v", err)
+			}
+		} else {
+			status.Token = cl.Token // approved while offline
+		}
+	} else if cl.Status == protocol.StatusApproved && hello.Token != cl.Token {
 		// The client lost or never received its token (config reset,
 		// disconnect/reconnect, reinstall). Rejecting forever would leave it
 		// stuck; instead drop the approval and ask the admin to approve again.
@@ -455,7 +472,8 @@ func (h *Hub) HandleClientWS(w http.ResponseWriter, r *http.Request, ip string, 
 		c.status = protocol.StatusPending
 		h.Events.PublishDebounced("clients")
 	}
-	c.sendJSON(protocol.TypeStatus, protocol.Status{Status: cl.Status})
+	status.Status = cl.Status
+	c.sendJSON(protocol.TypeStatus, status)
 
 	h.mu.Lock()
 	if old := h.conns[cl.ID]; old != nil {

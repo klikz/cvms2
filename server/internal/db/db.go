@@ -89,6 +89,12 @@ CREATE TABLE IF NOT EXISTS favorites (
 	camera_id INTEGER NOT NULL REFERENCES cameras(id) ON DELETE CASCADE,
 	PRIMARY KEY (user_id, camera_id)
 );
+CREATE TABLE IF NOT EXISTS camera_rtsp (
+	camera_id INTEGER PRIMARY KEY REFERENCES cameras(id) ON DELETE CASCADE,
+	enabled   INTEGER NOT NULL DEFAULT 0,
+	username  TEXT NOT NULL,
+	password  TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS audit_logs (
 	id       INTEGER PRIMARY KEY AUTOINCREMENT,
 	ts       INTEGER NOT NULL,
@@ -128,6 +134,7 @@ func Open(path string) (*DB, error) {
 func migrateColumns(sdb *sql.DB) error {
 	for _, c := range []struct{ table, column, def string }{
 		{"users", "viewer_idle_minutes", "INTEGER"},
+		{"clients", "token_pending", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		has, err := hasColumn(sdb, c.table, c.column)
 		if err != nil {

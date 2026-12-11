@@ -19,6 +19,7 @@ import (
 	"cvms/server/internal/config"
 	"cvms/server/internal/db"
 	"cvms/server/internal/hub"
+	"cvms/server/internal/rtspout"
 	"cvms/server/internal/stream"
 	"cvms/server/web"
 	"cvms/shared/appdir"
@@ -78,6 +79,7 @@ func openDB(cfgPath string) (*config.Config, *db.DB, error) {
 	if created {
 		log.Printf("default config created: %s", cfgPath)
 	}
+	log.Printf("database: %s", cfg.Resolve(cfg.DBPath))
 	d, err := db.Open(cfg.Resolve(cfg.DBPath))
 	if err != nil {
 		return nil, nil, err
@@ -110,6 +112,21 @@ func run(ctx context.Context, cfgPath string) error {
 	srv.SetService(spec)
 	go srv.RunMaintenance(ctx)
 	go srv.EnsureAutostart()
+
+	if cfg.RTSP.Enabled {
+		out, err := rtspout.New(rtspout.Options{
+			Address: cfg.RTSP.Listen, DB: d, Source: rtspout.HubSource(h),
+			Audit: srv.AuditRTSP, Limiter: srv.RTSPLimiter(),
+		})
+		if err != nil {
+			log.Printf("WARNING: RTSP output disabled: %v", err)
+			log.Printf("WARNING: if the port is busy, change \"rtsp.listen\" in %s and restart", cfg.Path())
+		} else {
+			defer out.Close()
+			srv.SetRTSP(out)
+			log.Printf("rtsp output: %s", cfg.RTSP.Listen)
+		}
+	}
 
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {

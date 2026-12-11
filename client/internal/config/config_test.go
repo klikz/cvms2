@@ -89,3 +89,28 @@ func TestBrokenStreamURLRepaired(t *testing.T) {
 		t.Fatalf("not repaired on update: %s", cam.Main.URL)
 	}
 }
+
+// A file without client_uid gets one that is saved, so the client keeps its
+// identity across restarts.
+func TestMissingClientUIDPersisted(t *testing.T) {
+	dir := t.TempDir()
+	box, err := secret.Open(filepath.Join(dir, "client.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte("name: x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	first, _, err := Load(path, box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, _, err := Load(path, box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uid := first.Get().ClientUID; uid == "" || uid != second.Get().ClientUID {
+		t.Fatalf("uid changed: %q -> %q", uid, second.Get().ClientUID)
+	}
+}

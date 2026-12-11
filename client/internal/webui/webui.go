@@ -304,6 +304,9 @@ type settingsDTO struct {
 	GPUDevice           string `json:"gpu_device"`
 	H264Encoder         string `json:"h264_encoder"`
 	FFmpegPath          string `json:"ffmpeg_path"`
+	ForceH264Main       bool   `json:"force_h264_main"`
+	ForceH264Sub        bool   `json:"force_h264_sub"`
+	ForceH264Max        int    `json:"force_h264_max"`
 	UIListen            string `json:"ui_listen"`
 	SessionIdle         int    `json:"session_idle_minutes"`
 }
@@ -312,7 +315,8 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	c := s.store.Get()
 	writeJSON(w, settingsDTO{Name: c.Name, ServerURL: c.ServerURL, SnapshotInterval: c.SnapshotInterval, StatusInterval: c.StatusInterval,
 		SnapshotConcurrency: c.SnapshotConcurrency, HWAccel: c.HWAccel, GPUDevice: c.GPUDevice,
-		H264Encoder: c.H264Encoder, FFmpegPath: c.FFmpegPath, UIListen: c.UI.Listen, SessionIdle: c.UI.SessionIdleMinutes})
+		H264Encoder: c.H264Encoder, FFmpegPath: c.FFmpegPath, UIListen: c.UI.Listen,
+		ForceH264Main: c.ForceH264Main, ForceH264Sub: c.ForceH264Sub, ForceH264Max: c.ForceH264Max, SessionIdle: c.UI.SessionIdleMinutes})
 }
 
 func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
@@ -349,7 +353,7 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 			ln.Close()
 		}
 	}
-	var serverChanged, nameChanged, restart bool
+	var serverChanged, nameChanged, videoChanged, restart bool
 	err := s.store.Update(func(c *config.Config) error {
 		serverChanged = c.ServerURL != d.ServerURL
 		nameChanged = c.Name != strings.TrimSpace(d.Name)
@@ -386,6 +390,12 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 			c.H264Encoder = d.H264Encoder
 		}
 		c.FFmpegPath = strings.TrimSpace(d.FFmpegPath)
+		if d.ForceH264Max >= 0 && d.ForceH264Max <= 1000 {
+			videoChanged = c.ForceH264Max != d.ForceH264Max
+			c.ForceH264Max = d.ForceH264Max
+		}
+		videoChanged = videoChanged || c.ForceH264Main != d.ForceH264Main || c.ForceH264Sub != d.ForceH264Sub
+		c.ForceH264Main, c.ForceH264Sub = d.ForceH264Main, d.ForceH264Sub
 		if d.UIListen != "" && d.UIListen != c.UI.Listen {
 			c.UI.Listen = d.UIListen
 			restart = true
@@ -399,7 +409,8 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusInternalServerError, "internal", err.Error())
 		return
 	}
-	if serverChanged || nameChanged {
+	// reconnecting restarts the streams and announces the new codecs
+	if serverChanged || nameChanged || videoChanged {
 		s.tun.Reconnect()
 	}
 	writeJSON(w, map[string]any{"ok": true, "restart_required": restart})

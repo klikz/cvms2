@@ -22,7 +22,7 @@ cvms/
 
 | Komanda | Vazifa |
 |---|---|
-| `make run` | ishga tushirish (Ubuntu) |
+| `make start` | ishga tushirish (Ubuntu) |
 | `make build` | Ubuntu uchun build → `builds/cvms-<app>-<versiya>-linux-amd64` |
 | `make runWin` | ishga tushirish (Windows) |
 | `make buildWin` | Windows uchun build → `builds/cvms-<app>-<versiya>-windows-amd64.exe` |
@@ -61,7 +61,7 @@ rejimga o'tadi (o'chirilmaydi).
   administrator sifatida ishga tushirilsa, servis avtomatik o'rnatiladi; aks holda UI buni ko'rsatadi.
 - Servis tizim hisobida ishlaydi va foydalanuvchi PATH'ini ko'rmasligi mumkin, shuning uchun yoqilganda
   topilgan ffmpeg yo'li `ffmpeg_path` ga yoziladi.
-- `make run` / `go run` rejimida autostart o'chiq (vaqtinchalik exe'ni servis qilib bo'lmaydi).
+- `make start` / `go run` rejimida autostart o'chiq (vaqtinchalik exe'ni servis qilib bo'lmaydi).
 - Servis keyingi yoqilishda ishga tushadi; konsoldagi nusxa bilan bir vaqtda ishga tushirmang (port band bo'ladi).
 
 ## Servis sifatida (Windows Service / systemd)
@@ -79,6 +79,7 @@ Ubuntu'da `sudo` bilan. Config fayllar exe yonida (yoki `-dir <papka>`).
 | Server web/API + client ulanishi | TCP 8080 | `listen` |
 | WebRTC media | UDP 8189, TCP 8189 | `webrtc.udp_port`, `webrtc.tcp_port` |
 | Client web UI | TCP 8081 (faqat 127.0.0.1) | `ui.listen` |
+| RTSP chiqish (tashqi servicelar) | TCP 8554 | `rtsp.listen` (`rtsp.enabled`) |
 
 Barcha portlar config fayl (`config.yaml`) orqali o'zgartiriladi. Port band bo'lsa dastur ishga
 tushmaydi va qaysi kalitni qaysi faylda o'zgartirish kerakligini logga yozadi; qiymatni almashtirib,
@@ -87,6 +88,23 @@ qayta ishga tushiring. Client UI portini web UI'dagi sozlamalardan ham o'zgartir
 Client serverga o'zi ulanadi (chiquvchi WebSocket) — client tomonda port ochish shart emas.
 Server NAT ortida bo'lsa `webrtc.public_ips` ga tashqi IP'ni yozing. UDP yopiq tarmoqlarda brauzer
 avtomatik WebSocket (MSE) orqali ko'rsatishga o'tadi.
+
+## Tashqi servicelar (RTSP)
+
+Serverdagi kameraga tashqi dastur (VLC, ffmpeg, AI-analitika, boshqa NVR) oddiy IP-kameradek
+ulanadi. **Clientlarni boshqarish** → client → kamera qatoridagi 🔗 tugmasi → yoqing va **Saqlang**.
+Har kameraning login/paroli alohida va faqat server uchun; haqiqiy kamera parolidan mustaqil.
+
+```
+rtsp://<login>:<parol>@<server>:8554/cam/<id>/main
+rtsp://<login>:<parol>@<server>:8554/cam/<id>/sub
+```
+
+- Faqat TCP (ffmpeg: `-rtsp_transport tcp`), Digest auth, audio yo'q.
+- H.264/H.265 kamera qanday yuborsa shunday uzatiladi; H.264 kerak bo'lsa havola oxiriga `?codec=h264`.
+- Oqim faqat ulanish bor paytda clientdan olinadi.
+- Parol almashtirilsa yoki o'chirilsa ochiq ulanishlar uziladi.
+- Video shifrlanmagan: internet orqali ulanishda VPN ishlating.
 
 ## Video yo'li
 
@@ -99,6 +117,9 @@ avtomatik WebSocket (MSE) orqali ko'rsatishga o'tadi.
   kamera turgan clientda (`h265_fallback: client`). Transcoder faqat H.264 tomoshabin bo'lgan paytda ishlaydi.
   Chrome H.265'da yiqilsa ("Aw, Snap! SIGILL" — ba'zi GPU drayverlarida) `h265_passthrough: false` qiling:
   server har doim H.264 beradi (H.265 kameralar uchun transcode ishlaydi).
+- **Majburiy H.264** (client → Sozlamalar → Video): main va/yoki sub H.265 oqimlar clientda H.264 ga o'giriladi.
+  Bir vaqtdagi limit to'lsa yoki GPU encoder ochilmasa, oqim H.265 holida ketadi (H.265 o'ynay olmaydigan
+  brauzer uchun uni server o'giradi).
 - **GPU**: server va client `hwaccel: auto` bilan bor GPU'ni topadi (NVIDIA CUDA/NVENC, Intel QSV,
   Linux VAAPI, Windows D3D11VA+AMF) va H.265 decode + H.264 encode'ni to'liq GPU'da qiladi.
   Avtoaniqlash haqiqiy sinov kodlash bilan tekshiradi; GPU ishlamasa CPU'ga qaytadi.

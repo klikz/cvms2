@@ -80,6 +80,12 @@ type Config struct {
 	// scaling the main stream down to H.264 (VirtualSubWidth×VirtualSubHeight)
 	// so the server grid does not get the heavy main stream.
 	SubFromMain bool `yaml:"sub_from_main"`
+	// ForceH264Main/Sub transcode H.265 main/sub streams to H.264 for
+	// every viewer. ForceH264Max limits such transcodes running at once
+	// (0 = no limit); streams above it are pushed as the camera sends them.
+	ForceH264Main bool `yaml:"force_h264_main"`
+	ForceH264Sub  bool `yaml:"force_h264_sub"`
+	ForceH264Max  int  `yaml:"force_h264_max"`
 	// Autostart installs the client as an OS service that starts at boot.
 	Autostart bool     `yaml:"autostart"`
 	Cameras   []Camera `yaml:"cameras"`
@@ -128,6 +134,9 @@ const header = `# CVMS client configuration.
 // Load reads path or creates a default file. created is true for a new file.
 func Load(path string, box *secret.Box) (s *Store, created bool, err error) {
 	cfg := defaults()
+	// The uid is the client's identity on the server: never keep a random
+	// default for a file that lacks it, or it would change on every restart.
+	cfg.ClientUID = ""
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		created = true
@@ -268,10 +277,27 @@ func (s *Store) save() error {
 		return err
 	}
 	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, append([]byte(header), b...), 0o600); err != nil {
+	if err := writeSync(tmp, append([]byte(header), b...)); err != nil {
 		return err
 	}
 	return os.Rename(tmp, s.path)
+}
+
+// writeSync writes b and flushes it to disk, so a power cut after the rename
+// cannot leave an empty config (and with it a new client identity).
+func writeSync(path string, b []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
 
 // Path returns the config file path.
@@ -287,6 +313,16 @@ const (
 // stream (no sub URL, sub_from_main enabled).
 func (c Camera) VirtualSub(subFromMain bool) bool {
 	return subFromMain && c.Sub.URL == "" && c.Main.URL != ""
+}
+
+// ForceH264 reports whether H.265 of this camera profile must be transcoded.
+// A camera without a sub stream serves "sub" from main, so the main setting
+// applies to it.
+func (c Config) ForceH264(cam Camera, profile string) bool {
+	if profile == protocol.ProfileSub && cam.Sub.URL != "" {
+		return c.ForceH264Sub
+	}
+	return c.ForceH264Main
 }
 
 // StreamURL returns the RTSP URL of a camera stream with credentials

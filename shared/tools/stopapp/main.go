@@ -1,6 +1,6 @@
 // Command stopapp stops a running CVMS app (used by `make stop`):
 //  1. stops its OS service (Windows Service / systemd) if it is installed and running;
-//  2. stops console copies started with `make run` (go run) or a built binary.
+//  2. stops console copies started with `make start` (go run) or a built binary.
 //
 // Usage: go run cvms/shared/tools/stopapp <server|client>
 package main

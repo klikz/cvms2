@@ -258,13 +258,15 @@ type Client struct {
 	CreatedAt  int64  `json:"created_at"`
 	LastSeen   int64  `json:"last_seen"`
 	ApprovedAt int64  `json:"approved_at"`
+	// TokenPending: approved while offline, the token is not confirmed yet.
+	TokenPending bool `json:"-"`
 }
 
-const clientCols = `id, uid, name, hostname, os, version, status, token, ip, created_at, last_seen, approved_at`
+const clientCols = `id, uid, name, hostname, os, version, status, token, ip, created_at, last_seen, approved_at, token_pending`
 
 func scanClient(s interface{ Scan(...any) error }) (*Client, error) {
 	c := &Client{}
-	err := s.Scan(&c.ID, &c.UID, &c.Name, &c.Hostname, &c.OS, &c.Version, &c.Status, &c.Token, &c.IP, &c.CreatedAt, &c.LastSeen, &c.ApprovedAt)
+	err := s.Scan(&c.ID, &c.UID, &c.Name, &c.Hostname, &c.OS, &c.Version, &c.Status, &c.Token, &c.IP, &c.CreatedAt, &c.LastSeen, &c.ApprovedAt, &c.TokenPending)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -332,7 +334,13 @@ func (d *DB) SetClientStatus(id int64, status, token string) error {
 	if status == protocol.StatusApproved {
 		approved = Now()
 	}
-	_, err := d.Exec(`UPDATE clients SET status=?, token=?, approved_at=? WHERE id=?`, status, token, approved, id)
+	_, err := d.Exec(`UPDATE clients SET status=?, token=?, approved_at=?, token_pending=0 WHERE id=?`, status, token, approved, id)
+	return err
+}
+
+// SetTokenPending marks whether the client still has to receive its token.
+func (d *DB) SetTokenPending(id int64, pending bool) error {
+	_, err := d.Exec(`UPDATE clients SET token_pending=? WHERE id=?`, pending, id)
 	return err
 }
 
@@ -471,6 +479,41 @@ func (d *DB) SetClientCamerasOffline(clientID int64) error {
 // UpdateCameraMeta sets the admin display name and location.
 func (d *DB) UpdateCameraMeta(id int64, displayName, location string) error {
 	_, err := d.Exec(`UPDATE cameras SET display_name=?, location=? WHERE id=?`, displayName, location, id)
+	return err
+}
+
+// ---------------------------------------------------------------- rtsp access
+
+// CameraRTSP is the login external services use to pull one camera from the
+// server over RTSP. It is unrelated to the credentials of the real camera.
+// The password is stored as is: Digest auth needs it and admins can read it.
+type CameraRTSP struct {
+	CameraID int64  `json:"-"`
+	Enabled  bool   `json:"enabled"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
+// CameraRTSP loads the RTSP login of a camera.
+func (d *DB) CameraRTSP(camID int64) (*CameraRTSP, error) {
+	a := &CameraRTSP{CameraID: camID}
+	var enabled int
+	err := d.QueryRow(`SELECT enabled, username, password FROM camera_rtsp WHERE camera_id=?`, camID).Scan(&enabled, &a.Username, &a.Password)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	a.Enabled = enabled == 1
+	return a, nil
+}
+
+// SaveCameraRTSP inserts or replaces the RTSP login of a camera.
+func (d *DB) SaveCameraRTSP(a *CameraRTSP) error {
+	_, err := d.Exec(`INSERT INTO camera_rtsp(camera_id, enabled, username, password) VALUES(?,?,?,?)
+		ON CONFLICT(camera_id) DO UPDATE SET enabled=excluded.enabled, username=excluded.username, password=excluded.password`,
+		a.CameraID, boolInt(a.Enabled), a.Username, a.Password)
 	return err
 }
 

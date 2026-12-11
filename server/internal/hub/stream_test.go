@@ -111,3 +111,32 @@ func TestClientFallbackUsesSeparateUpstream(t *testing.T) {
 		t.Fatal("native upstream expected")
 	}
 }
+
+// A client without encoder capacity pushes H.265: browsers that can play it
+// get it as it is, without a server transcoder and without reconnect loops.
+func TestLimitedClientStream(t *testing.T) {
+	h, c := testHub(t, "server")
+	cam := h265Cam()
+	cam.Sub.Codec = "h264" // announced by a client that forces H.264
+	v, _ := h.Subscribe(cam, "sub", true)
+	if v.Codec != "h264" {
+		t.Fatalf("want h264, got %s", v.Codec)
+	}
+	st := nextStart(t, c)
+	h.onStreamInfo(c, protocol.StreamInfoMsg{StreamID: st.StreamID, Codec: "h265", Limited: true})
+	select {
+	case <-v.Done():
+	default:
+		t.Fatal("viewer must reconnect")
+	}
+	v2, _ := h.Subscribe(cam, "sub", true)
+	h.Unsubscribe(v)
+	if v2.Codec != "h265" {
+		t.Fatalf("want h265, got %s", v2.Codec)
+	}
+	v2.s.mu.Lock()
+	defer v2.s.mu.Unlock()
+	if v2.s.needTranscodeLocked(v2.s.run) || v2.s.run.tcStarting {
+		t.Fatal("no server transcoder expected")
+	}
+}

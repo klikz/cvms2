@@ -23,6 +23,13 @@ type WebRTC struct {
 	STUNServers []string `yaml:"stun_servers"`
 }
 
+// RTSP configures the output that external services pull cameras from. A
+// camera is reachable only after an admin enables RTSP for it.
+type RTSP struct {
+	Enabled bool   `yaml:"enabled"`
+	Listen  string `yaml:"listen"`
+}
+
 // Config is the server configuration.
 type Config struct {
 	Listen             string `yaml:"listen"`
@@ -52,6 +59,7 @@ type Config struct {
 	// combinations crash the tab on H.265, "Aw, Snap! SIGILL").
 	H265Passthrough bool   `yaml:"h265_passthrough"`
 	WebRTC          WebRTC `yaml:"webrtc"`
+	RTSP            RTSP   `yaml:"rtsp"`
 	// AuditViews: which camera views are logged: main | all | none.
 	AuditViews string `yaml:"audit_views"`
 	// Autostart installs the server as an OS service that starts at boot.
@@ -78,6 +86,7 @@ func Default() *Config {
 		H265Passthrough:      true,
 		AuditViews:           "main",
 		Autostart:            true,
+		RTSP:                 RTSP{Enabled: true, Listen: ":8554"},
 		WebRTC: WebRTC{
 			UDPPort:   8189,
 			TCPPort:   8189,
@@ -92,6 +101,7 @@ const header = `# CVMS server configuration.
 #   listen           - web UI / API / client connections, "host:port" or ":port"
 #   webrtc.udp_port  - WebRTC media (UDP), 0 = random port
 #   webrtc.tcp_port  - WebRTC over TCP, 0 = disabled
+#   rtsp.listen      - RTSP output for external services (TCP)
 `
 
 // Load reads path, or writes and returns the default config when missing.
@@ -127,6 +137,9 @@ func (c *Config) fix() {
 	}
 	if c.WebRTC.TCPPort < 0 || c.WebRTC.TCPPort > 65535 {
 		c.WebRTC.TCPPort = d.WebRTC.TCPPort
+	}
+	if c.RTSP.Listen == "" {
+		c.RTSP.Listen = d.RTSP.Listen
 	}
 	if c.DBPath == "" {
 		c.DBPath = d.DBPath

@@ -25,6 +25,7 @@ import (
 	"cvms/shared/ffmpegx"
 	"cvms/shared/media"
 	"cvms/shared/protocol"
+	"cvms/shared/redact"
 )
 
 // Connection states.
@@ -60,6 +61,7 @@ type Tunnel struct {
 	streams map[uint32]context.CancelFunc
 
 	transcodes atomic.Int32
+	forced     atomic.Int32 // running "force H.264" transcodes
 }
 
 // New creates the tunnel.
@@ -351,7 +353,7 @@ func (t *Tunnel) startStream(parent context.Context, c *conn, m protocol.StreamS
 		if active { // not stopped by the server: report the failure
 			msg := "stream ended"
 			if err != nil && !errors.Is(err, context.Canceled) {
-				msg = err.Error()
+				msg = redact.URLs(lastLine(err.Error())) // ffmpeg quotes the camera URL
 			}
 			c.sendJSON(protocol.TypeStreamError, protocol.StreamError{StreamID: m.StreamID, Error: msg})
 		}
@@ -384,9 +386,85 @@ func (t *Tunnel) pushStream(ctx context.Context, c *conn, m protocol.StreamStart
 		}
 	}
 	ffmpeg := t.cams.FFmpeg()
+	src := codec
+	if src == "other" {
+		src = st.Codec
+	}
+	s := source{cam: cam, url: rtspURL, ffmpeg: ffmpeg, src: src, codec: codec, virtual: virtual}
 	// The server asks for H.264 when a browser cannot play H.265
 	// (h265_fallback: client); non-H.264/H.265 sources are always converted.
 	transcode := virtual || codec == "other" || (codec == protocol.CodecH265 && m.Codec == protocol.CodecH264)
+	if transcode || codec != protocol.CodecH265 || !cfg.ForceH264(cam, m.Profile) {
+		_, err := t.runFFmpeg(ctx, c, m, s, transcode, false)
+		return err
+	}
+	// Forced H.264: stay within the limit and pass the stream through when
+	// the GPU cannot take one more.
+	release, ok := t.reserveForced(ctx, cfg.ForceH264Max)
+	if !ok {
+		log.Printf("stream %d: %s %s: H.264 limit (%d) reached, sending H.265", m.StreamID, cam.Name, m.Profile, cfg.ForceH264Max)
+		_, err := t.runFFmpeg(ctx, c, m, s, false, true)
+		return err
+	}
+	sent, err := t.runFFmpeg(ctx, c, m, s, true, false)
+	release()
+	if !sent && ctx.Err() == nil && err != nil && encoderBusy(err.Error()) {
+		log.Printf("stream %d: %s %s: GPU encoder unavailable, sending H.265: %s", m.StreamID, cam.Name, m.Profile, redact.URLs(lastLine(err.Error())))
+		_, err = t.runFFmpeg(ctx, c, m, s, false, true)
+	}
+	return err
+}
+
+// reserveForced takes one forced-transcode slot; max 0 means no limit. The
+// slot is freed by release or as soon as the stream is cancelled.
+func (t *Tunnel) reserveForced(ctx context.Context, max int) (release func(), ok bool) {
+	for {
+		n := t.forced.Load()
+		if max > 0 && int(n) >= max {
+			return nil, false
+		}
+		if t.forced.CompareAndSwap(n, n+1) {
+			break
+		}
+	}
+	var once sync.Once
+	free := func() { once.Do(func() { t.forced.Add(-1) }) }
+	stop := context.AfterFunc(ctx, free)
+	return func() { stop(); free() }, true
+}
+
+// encoderBusy reports whether ffmpeg failed because the GPU has no capacity
+// (e.g. the NVENC session limit), not because of the camera.
+func encoderBusy(msg string) bool {
+	msg = strings.ToLower(msg)
+	for _, s := range []string{"openencodesessionex", "no capable devices", "error while opening encoder", "incompatible client key", "cuda_error_out_of_memory"} {
+		if strings.Contains(msg, s) {
+			return true
+		}
+	}
+	return false
+}
+
+func lastLine(s string) string {
+	return s[strings.LastIndex(s, "\n")+1:]
+}
+
+// source is what runFFmpeg reads.
+type source struct {
+	cam    config.Camera
+	url    string
+	ffmpeg string
+	src    string // codec of the camera
+	codec  string // h264 | h265 | other
+	// virtual: a sub stream scaled down from main, always transcoded
+	virtual bool
+}
+
+// runFFmpeg pushes one ffmpeg run. sent reports whether any frame left it;
+// the error holds all of ffmpeg's messages.
+func (t *Tunnel) runFFmpeg(ctx context.Context, c *conn, m protocol.StreamStart, s source, transcode, limited bool) (sent bool, err error) {
+	cfg := t.store.Get()
+	cam, rtspURL, ffmpeg, src, codec, virtual := s.cam, s.url, s.ffmpeg, s.src, s.codec, s.virtual
 	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin"}
 	var pipe ffmpegx.Pipeline
 	if transcode {
@@ -415,18 +493,14 @@ func (t *Tunnel) pushStream(ctx context.Context, c *conn, m protocol.StreamStart
 	cameras.HideWindow(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return err
+		return false, err
 	}
 	var stderr tailBuffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start ffmpeg: %w", err)
+		return false, fmt.Errorf("start ffmpeg: %w", err)
 	}
-	src := codec
-	if src == "other" {
-		src = st.Codec
-	}
-	c.sendJSON(protocol.TypeStreamInfo, protocol.StreamInfoMsg{StreamID: m.StreamID, Codec: outCodec, SourceCodec: src, Transcoded: transcode})
+	c.sendJSON(protocol.TypeStreamInfo, protocol.StreamInfoMsg{StreamID: m.StreamID, Codec: outCodec, SourceCodec: src, Transcoded: transcode, Limited: limited})
 	if virtual {
 		log.Printf("stream %d start: %s sub from main (%s -> %s %dx%d via %s)", m.StreamID, cam.Name, src, outCodec, config.VirtualSubWidth, config.VirtualSubHeight, pipe.Name)
 	} else if transcode {
@@ -459,19 +533,20 @@ func (t *Tunnel) pushStream(ctx context.Context, c *conn, m protocol.StreamStart
 			continue
 		}
 		needKey = false
+		sent = true
 	}
 	werr := cmd.Wait()
 	log.Printf("stream %d stop: %s %s", m.StreamID, cam.Name, m.Profile)
 	if ctx.Err() != nil {
-		return ctx.Err()
+		return sent, ctx.Err()
 	}
-	if s := stderr.String(); s != "" {
-		return errors.New(s)
+	if s := stderr.All(); s != "" {
+		return sent, errors.New(s)
 	}
 	if werr != nil {
-		return werr
+		return sent, werr
 	}
-	return errors.New("stream ended")
+	return sent, errors.New("stream ended")
 }
 
 type tailBuffer struct {
@@ -482,21 +557,18 @@ type tailBuffer struct {
 func (t *tailBuffer) Write(p []byte) (int, error) {
 	t.mu.Lock()
 	t.b = append(t.b, p...)
-	if len(t.b) > 2048 {
-		t.b = t.b[len(t.b)-2048:]
+	if len(t.b) > 8192 {
+		t.b = t.b[len(t.b)-8192:]
 	}
 	t.mu.Unlock()
 	return len(p), nil
 }
 
-func (t *tailBuffer) String() string {
+// All returns the kept tail of the output.
+func (t *tailBuffer) All() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	s := strings.TrimSpace(string(t.b))
-	if i := strings.LastIndex(s, "\n"); i >= 0 {
-		s = s[i+1:]
-	}
-	return s
+	return strings.TrimSpace(string(t.b))
 }
 
 // ---------------------------------------------------------------- connection

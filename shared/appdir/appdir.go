@@ -8,7 +8,9 @@ import (
 )
 
 // Dir returns the directory next to the executable. When running via
-// `go run` (binary in a temp go-build dir) it returns the working directory.
+// `go run` (binary in a temp go-build dir) it returns <wd>/builds if the built
+// program already has a config there, so both ways of starting it share the
+// same data; otherwise the working directory.
 func Dir() string {
 	if exe, err := os.Executable(); err == nil {
 		if r, err := filepath.EvalSymlinks(exe); err == nil {
@@ -22,6 +24,10 @@ func Dir() string {
 	wd, err := os.Getwd()
 	if err != nil {
 		return "."
+	}
+	built := filepath.Join(wd, "builds")
+	if _, err := os.Stat(filepath.Join(built, "config.yaml")); err == nil {
+		return built
 	}
 	return wd
 }

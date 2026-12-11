@@ -143,6 +143,9 @@ type StreamInfoMsg struct {
 	Codec       string `json:"codec"`
 	SourceCodec string `json:"source_codec"`
 	Transcoded  bool   `json:"transcoded"`
+	// Limited: the client should have transcoded to H.264 but has no
+	// encoder capacity left, so it pushes the native H.265.
+	Limited bool `json:"limited,omitempty"`
 }
 
 // StreamError reports a failed stream.

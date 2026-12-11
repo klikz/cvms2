@@ -8,6 +8,7 @@ import (
 	"cvms/server/internal/db"
 	"cvms/shared/media"
 	"cvms/shared/protocol"
+	"cvms/shared/redact"
 )
 
 // Frame is one access unit delivered to viewers.
@@ -31,7 +32,8 @@ type Viewer struct {
 	Camera  *db.Camera
 	Profile string
 	// Codec is what this viewer receives: h264 or h265.
-	Codec string
+	Codec  string
+	h265OK bool // the browser can decode H.265
 }
 
 // Frames returns the frame channel.
@@ -70,6 +72,7 @@ type run struct {
 	id         uint32
 	codec      string // codec pushed by the client
 	transcoded bool   // the client transcoded
+	limited    bool   // the client could not transcode and pushes H.265
 	tc         *transcoder
 	tcStarting bool
 	inParams   media.ParamCache // H.265 input (conn goroutine only)
@@ -123,14 +126,17 @@ func (h *Hub) Subscribe(cam *db.Camera, profile string, h265OK bool) (*Viewer, e
 		s = &stream{key: key, clientID: cam.ClientID, camUID: cam.CamUID, viewers: map[*Viewer]struct{}{}}
 		h.streams[key] = s
 	}
-	v := &Viewer{ch: make(chan Frame, 90), done: make(chan struct{}), needKey: true, s: s, Camera: cam, Profile: profile, Codec: want}
+	v := &Viewer{ch: make(chan Frame, 90), done: make(chan struct{}), needKey: true, s: s, Camera: cam, Profile: profile, Codec: want, h265OK: h265OK}
 	s.mu.Lock()
+	if s.run != nil && s.run.limited && h265OK {
+		v.Codec = protocol.CodecH265 // no transcode needed for this browser
+	}
 	if s.idleTimer != nil {
 		s.idleTimer.Stop()
 		s.idleTimer = nil
 	}
 	s.viewers[v] = struct{}{}
-	if want == protocol.CodecH264 {
+	if v.Codec == protocol.CodecH264 {
 		s.n264++
 	}
 	running := s.run != nil
@@ -270,14 +276,30 @@ func (h *Hub) ensureTranscoderLocked(s *stream) {
 	if r == nil || r.codec != protocol.CodecH265 {
 		return
 	}
+	need := s.needTranscodeLocked(r)
 	switch {
-	case s.n264 > 0 && r.tc == nil && !r.tcStarting:
+	case need && r.tc == nil && !r.tcStarting:
 		r.tcStarting = true
 		go h.startTranscoder(s, r)
-	case s.n264 == 0 && r.tc != nil:
+	case !need && r.tc != nil:
 		r.tc.Close()
 		r.tc = nil
 	}
+}
+
+// needTranscodeLocked reports whether some viewer depends on the server's
+// transcoder. On a limited run, browsers with H.265 are about to reconnect
+// for the native stream, so they do not count.
+func (s *stream) needTranscodeLocked(r *run) bool {
+	if !r.limited {
+		return s.n264 > 0
+	}
+	for v := range s.viewers {
+		if v.Codec == protocol.CodecH264 && !v.h265OK {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *Hub) startTranscoder(s *stream, r *run) {
@@ -293,7 +315,7 @@ func (h *Hub) startTranscoder(s *stream, r *run) {
 		s.lastErr = "transcoder: " + err.Error()
 		return
 	}
-	if s.run != r || s.n264 == 0 {
+	if s.run != r || !s.needTranscodeLocked(r) {
 		tc.Close()
 		return
 	}
@@ -328,6 +350,15 @@ func (h *Hub) onStreamInfo(c *conn, m protocol.StreamInfoMsg) {
 	}
 	r.codec = m.Codec
 	r.transcoded = m.Transcoded
+	r.limited = m.Limited && m.Codec == protocol.CodecH265
+	if r.limited {
+		// browsers with H.265 reconnect and get the stream as it is
+		for v := range s.viewers {
+			if v.h265OK && v.Codec == protocol.CodecH264 {
+				v.close()
+			}
+		}
+	}
 	s.lastErr = ""
 	h.ensureTranscoderLocked(s)
 }
@@ -337,6 +368,8 @@ func (h *Hub) onStreamError(c *conn, m protocol.StreamError) {
 	if s == nil {
 		return
 	}
+	// ffmpeg errors quote the camera URL, password included.
+	m.Error = redact.URLs(m.Error)
 	log.Printf("stream cam=%d %s error: %s", s.key.cam, s.key.profile, m.Error)
 	s.mu.Lock()
 	s.lastErr = m.Error

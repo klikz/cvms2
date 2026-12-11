@@ -20,6 +20,7 @@ import (
 	"cvms/client/internal/streamurl"
 	"cvms/shared/ffmpegx"
 	"cvms/shared/protocol"
+	"cvms/shared/redact"
 )
 
 // Manager owns runtime camera state.
@@ -277,7 +278,7 @@ func (m *Manager) Info() []protocol.CameraInfo {
 		if !c.Enabled {
 			continue
 		}
-		sub := protocol.StreamInfo{Available: c.Sub.URL != "", Codec: c.Sub.Codec, Width: c.Sub.Width, Height: c.Sub.Height}
+		sub := protocol.StreamInfo{Available: c.Sub.URL != "", Codec: pushedCodec(cfg, c, protocol.ProfileSub, c.Sub.Codec), Width: c.Sub.Width, Height: c.Sub.Height}
 		if c.VirtualSub(cfg.SubFromMain) {
 			sub = protocol.StreamInfo{Available: true, Codec: protocol.CodecH264, Width: config.VirtualSubWidth, Height: config.VirtualSubHeight, Virtual: true}
 		}
@@ -287,11 +288,20 @@ func (m *Manager) Info() []protocol.CameraInfo {
 			Host:   c.Host,
 			Model:  strings.TrimSpace(c.Manufacturer + " " + c.Model),
 			Online: m.Online(c.ID),
-			Main:   protocol.StreamInfo{Available: c.Main.URL != "", Codec: c.Main.Codec, Width: c.Main.Width, Height: c.Main.Height},
+			Main:   protocol.StreamInfo{Available: c.Main.URL != "", Codec: pushedCodec(cfg, c, protocol.ProfileMain, c.Main.Codec), Width: c.Main.Width, Height: c.Main.Height},
 			Sub:    sub,
 		})
 	}
 	return out
+}
+
+// pushedCodec is the codec the server is told about: a stream that is forced
+// to H.264 must be announced as H.264, so viewers ask for that.
+func pushedCodec(cfg config.Config, c config.Camera, profile, codec string) string {
+	if codec == protocol.CodecH265 && cfg.ForceH264(c, profile) {
+		return protocol.CodecH264
+	}
+	return codec
 }
 
 // ---------------------------------------------------------------- probing
@@ -340,7 +350,7 @@ func ffError(err error, stderr string) error {
 	if errors.Is(err, exec.ErrNotFound) || strings.Contains(err.Error(), "executable file not found") {
 		return errors.New("ffmpeg/ffprobe not found")
 	}
-	s := strings.TrimSpace(stderr)
+	s := redact.URLs(strings.TrimSpace(stderr))
 	low := strings.ToLower(s)
 	switch {
 	case strings.Contains(low, "401") || strings.Contains(low, "unauthorized"):

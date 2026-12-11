@@ -83,6 +83,8 @@ func load(dir string) (*config.Store, error) {
 	}
 	if created {
 		log.Printf("default config created: %s", store.Path())
+	} else {
+		log.Printf("config: %s", store.Path())
 	}
 	return store, nil
 }

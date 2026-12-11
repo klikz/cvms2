@@ -37,6 +37,7 @@ type Server struct {
 	version string
 	auditCh chan *db.AuditEntry
 	spec    svc.Spec
+	rtsp    RTSPOutput // nil when RTSP output is not running
 }
 
 // New creates the API server.
@@ -104,6 +105,8 @@ func (s *Server) Handler() http.Handler {
 				r.Post("/clients/{id}/block", s.handleClientBlock)
 				r.Delete("/clients/{id}", s.handleClientDelete)
 				r.Put("/cameras/{id}", s.handleCameraMeta)
+				r.Get("/cameras/{id}/rtsp", s.handleCameraRTSP)
+				r.Put("/cameras/{id}/rtsp", s.handleCameraRTSPSet)
 
 				r.Get("/users", s.handleUsers)
 				r.Post("/users", s.handleUserCreate)

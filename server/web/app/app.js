@@ -761,6 +761,7 @@
               el("div", { class: "grow" }, el("b", null, cam.name), el("span", { class: "meta" }, [cam.display_name ? t("cam.orig") + ": " + cam.orig_name : null, cam.host, cam.model].filter(Boolean).join(" · "))),
               cam.location ? el("span", { class: "badge" }, icon("pin"), cam.location) : null,
               streamBadges(t("cam.main"), cam.main), streamBadges(t("cam.sub"), cam.sub),
+              x.status === "approved" ? btn({ icon: "link", size: "sm", title: t("rtsp.title"), onClick: () => rtspDialog(cam) }) : null,
               btn({ icon: "edit", size: "sm", title: t("common.edit"), onClick: () => editCamera(cam) }))) :
               el("div", { class: "cam-row muted" }, t("clients.no_cameras"))))));
         }
@@ -819,6 +820,62 @@
         label: t("common.save"), kind: "primary", onClick: async () => {
           await api("/api/cameras/" + cam.id, { method: "PUT", body: { display_name: name.value, location: loc.value } });
           await refreshData();
+        },
+      }],
+    });
+  }
+
+  // navigator.clipboard exists only on https and localhost
+  async function copyText(text) {
+    if (navigator.clipboard) await navigator.clipboard.writeText(text);
+    else {
+      const a = el("textarea", { value: text });
+      document.body.appendChild(a);
+      a.value = text;
+      a.select();
+      const ok = document.execCommand("copy");
+      a.remove();
+      if (!ok) return;
+    }
+    CVMS.toast(t("rtsp.copied"), "ok");
+  }
+
+  function randomPassword() {
+    return Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  // RTSP login of one camera, for external services
+  async function rtspDialog(cam) {
+    let cfg;
+    try { cfg = await api("/api/cameras/" + cam.id + "/rtsp"); } catch (e) { return CVMS.err(e); }
+    const enabled = el("input", { type: "checkbox", checked: cfg.enabled });
+    const user = el("input", { class: "input", value: cfg.username, maxlength: "32", autocomplete: "off", spellcheck: "false" });
+    const pass = el("input", { class: "input", value: cfg.password, maxlength: "64", autocomplete: "off", spellcheck: "false" });
+    const regen = btn({ icon: "refresh", title: t("rtsp.new_password"), onClick: () => { pass.value = randomPassword(); links(); } });
+    const profiles = cam.sub && cam.sub.available ? ["main", "sub"] : ["main"];
+    const rows = profiles.map((profile) => {
+      const url = el("input", { class: "input grow", readonly: true });
+      const copy = btn({ label: t("rtsp.copy"), size: "sm", onClick: () => copyText(url.value).catch(CVMS.err) });
+      return { profile, url, field: CVMS.field(t("cam." + profile), el("div", { class: "row" }, url, copy)) };
+    });
+    function links() {
+      rows.forEach((r) => { r.url.value = "rtsp://" + user.value + ":" + pass.value + "@" + location.hostname + ":" + cfg.port + "/cam/" + cam.id + "/" + r.profile; });
+    }
+    user.oninput = pass.oninput = links;
+    links();
+    CVMS.modal({
+      title: t("rtsp.title") + " · " + cam.name,
+      wide: true,
+      body: el("div", null,
+        cfg.running ? null : el("p", { class: "badge badge-warn" }, t("rtsp.not_running")),
+        el("div", { class: "field" }, el("label", { class: "check" }, enabled, t("rtsp.enable"))),
+        CVMS.field(t("rtsp.username"), user),
+        CVMS.field(t("rtsp.password"), el("div", { class: "row" }, pass, regen), t("rtsp.password_hint")),
+        rows.map((r) => r.field)),
+      actions: [{ label: t("common.cancel") }, {
+        label: t("common.save"), kind: "primary", onClick: async () => {
+          await api("/api/cameras/" + cam.id + "/rtsp", { method: "PUT", body: { enabled: enabled.checked, username: user.value, password: pass.value } });
+          CVMS.toast(t("rtsp.saved"), "ok");
         },
       }],
     });

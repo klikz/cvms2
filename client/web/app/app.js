@@ -906,6 +906,9 @@
       conc: el("input", { class: "input", type: "number", min: "1", max: "64", value: s.snapshot_concurrency }),
       enc: el("select", { class: "select" }, ["auto", "libx264", "h264_nvenc", "h264_qsv", "h264_vaapi", "h264_amf"].map((m) => el("option", { value: m, selected: s.h264_encoder === m }, m === "auto" ? t("settings.encoder_auto") : m))),
       ffmpeg: el("input", { class: "input mono", value: s.ffmpeg_path, placeholder: t("settings.ffmpeg_ph") }),
+      h264Main: CVMS.toggle(!!s.force_h264_main, null, { label: t("settings.force_h264_main") }),
+      h264Sub: CVMS.toggle(!!s.force_h264_sub, null, { label: t("settings.force_h264_sub") }),
+      h264Max: el("input", { class: "input", type: "number", min: "0", max: "1000", value: s.force_h264_max || 0 }),
       listen: el("input", { class: "input mono", value: s.ui_listen }),
       idle: el("input", { class: "input", type: "number", min: "5", max: "1440", value: s.session_idle_minutes }),
     };
@@ -924,7 +927,10 @@
           S.status && S.status.pipeline ? notice(S.status.pipeline.hwaccel ? "info" : "", "monitor", t("settings.pipeline_now", { p: S.status.pipeline.name })) : null,
           el("div", { class: "form-row" }, CVMS.field(t("settings.hwaccel"), f.hw, t("settings.hwaccel_hint")), CVMS.field(t("settings.encoder"), f.enc)),
           el("div", { class: "form-row" }, CVMS.field(t("settings.gpu_device"), f.gpu, t("settings.gpu_device_hint")), CVMS.field(t("settings.snapshot_concurrency"), f.conc, t("settings.snapshot_concurrency_hint"))),
-          CVMS.field(t("settings.ffmpeg"), f.ffmpeg, t("settings.ffmpeg_hint")))),
+          CVMS.field(t("settings.ffmpeg"), f.ffmpeg, t("settings.ffmpeg_hint")),
+          el("div", { class: "form-row" },
+            CVMS.field(t("settings.force_h264"), el("div", { style: { display: "grid", gap: "8px" } }, f.h264Main, f.h264Sub), t("settings.force_h264_hint")),
+            CVMS.field(t("settings.force_h264_max"), f.h264Max, t("settings.force_h264_max_hint"))))),
       el("div", { class: "card" },
         el("div", { class: "card-head" }, el("div", null, el("h3", { class: "card-title" }, t("settings.security")), el("p", { class: "card-sub" }, t("settings.security_sub")))),
         el("div", { class: "card-body" },
@@ -938,6 +944,7 @@
         const body = Object.assign({}, s, {
           name: f.name.value.trim(), snapshot_interval: +f.snap.value, status_interval: +f.status.value,
           hwaccel: f.hw.value, gpu_device: f.gpu.value.trim(), snapshot_concurrency: +f.conc.value, h264_encoder: f.enc.value, ffmpeg_path: f.ffmpeg.value.trim(),
+          force_h264_main: f.h264Main.querySelector("input").checked, force_h264_sub: f.h264Sub.querySelector("input").checked, force_h264_max: +f.h264Max.value,
           ui_listen: f.listen.value.trim(), session_idle_minutes: +f.idle.value,
         });
         const r = await api("/api/settings", { method: "PUT", body });
