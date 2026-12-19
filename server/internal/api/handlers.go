@@ -30,9 +30,12 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := userFrom(r)
-	var allowed map[int64]bool
+	var allowed db.Access
 	if !u.IsAdmin() {
-		allowed, _ = s.db.PermittedClients(u.ID)
+		allowed, _ = s.db.UserAccess(u.ID)
+		if allowed == nil {
+			allowed = db.Access{}
+		}
 	}
 	var nClients, nOnline, nPending, nCams, nCamsOnline int
 	status := map[int64]string{}
@@ -41,7 +44,7 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 		if c.Status == protocol.StatusPending {
 			nPending++
 		}
-		if c.Status != protocol.StatusApproved || (allowed != nil && !allowed[c.ID]) {
+		if c.Status != protocol.StatusApproved || (allowed != nil && !allowed.Client(c.ID)) {
 			continue
 		}
 		nClients++
@@ -50,7 +53,7 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	for _, c := range cams {
-		if status[c.ClientID] != protocol.StatusApproved || (allowed != nil && !allowed[c.ClientID]) {
+		if status[c.ClientID] != protocol.StatusApproved || (allowed != nil && !allowed.Camera(c.ClientID, c.ID)) {
 			continue
 		}
 		nCams++
@@ -96,16 +99,16 @@ func (s *Server) visibleClients(u *db.User) ([]*clientView, error) {
 	if err != nil {
 		return nil, err
 	}
-	var allowed map[int64]bool
+	var allowed db.Access
 	if !u.IsAdmin() {
-		if allowed, err = s.db.PermittedClients(u.ID); err != nil {
+		if allowed, err = s.db.UserAccess(u.ID); err != nil {
 			return nil, err
 		}
 	}
 	byID := map[int64]*clientView{}
 	out := []*clientView{}
 	for _, c := range clients {
-		if !u.IsAdmin() && (c.Status != protocol.StatusApproved || !allowed[c.ID]) {
+		if !u.IsAdmin() && (c.Status != protocol.StatusApproved || !allowed.Client(c.ID)) {
 			continue
 		}
 		cv := &clientView{Client: c, Online: s.hub.IsOnline(c.ID), Cameras: []*db.Camera{}}
@@ -117,6 +120,9 @@ func (s *Server) visibleClients(u *db.User) ([]*clientView, error) {
 	}
 	for _, cam := range cams {
 		if cv := byID[cam.ClientID]; cv != nil {
+			if !u.IsAdmin() && !allowed.Camera(cam.ClientID, cam.ID) {
+				continue
+			}
 			if !cv.Online {
 				cam.Online = false
 			}
@@ -225,8 +231,8 @@ func (s *Server) camera(w http.ResponseWriter, r *http.Request) *db.Camera {
 	}
 	u := userFrom(r)
 	if !u.IsAdmin() {
-		allowed, err := s.db.PermittedClients(u.ID)
-		if err != nil || !allowed[cam.ClientID] {
+		allowed, err := s.db.UserAccess(u.ID)
+		if err != nil || !allowed.Camera(cam.ClientID, cam.ID) {
 			apiError(w, http.StatusForbidden, "forbidden", "no access to this camera")
 			return nil
 		}
@@ -602,13 +608,68 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = s.db.DeleteUserSessions(u.ID, keep)
 	}
-	if err := s.db.SetPermissions(u.ID, req.Clients); err != nil {
+	// clients left out: access is managed on the user page (PUT .../access)
+	if req.Clients != nil {
+		if err := s.db.SetPermissions(u.ID, req.Clients); err != nil {
+			internalError(w, err)
+			return
+		}
+		changes = append(changes, "clients="+strconv.Itoa(len(req.Clients)))
+	}
+	s.auditReq(r, "user_update", u.Username, strings.Join(changes, ", "))
+	writeJSON(w, okResp)
+}
+
+func (s *Server) handleUser(w http.ResponseWriter, r *http.Request) {
+	u, err := s.db.UserWithAccess(idParam(r))
+	if err != nil {
+		if isNotFound(err) {
+			apiError(w, http.StatusNotFound, "not_found", "user not found")
+			return
+		}
 		internalError(w, err)
 		return
 	}
-	changes = append(changes, "clients="+strconv.Itoa(len(req.Clients)))
-	s.auditReq(r, "user_update", u.Username, strings.Join(changes, ", "))
-	writeJSON(w, okResp)
+	writeJSON(w, u)
+}
+
+// handleUserAccess replaces the clients and cameras a user may view.
+func (s *Server) handleUserAccess(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Access []db.ClientAccess `json:"access"`
+	}
+	if err := readJSON(r, &req); err != nil || len(req.Access) > 10000 {
+		apiError(w, http.StatusBadRequest, "bad_request", "invalid request")
+		return
+	}
+	u, err := s.db.UserByID(idParam(r))
+	if err != nil {
+		apiError(w, http.StatusNotFound, "not_found", "user not found")
+		return
+	}
+	if err := s.db.SetAccess(u.ID, req.Access); err != nil {
+		internalError(w, err)
+		return
+	}
+	nCams, nAll := 0, 0
+	for _, a := range req.Access {
+		if a.All {
+			nAll++
+		} else {
+			nCams += len(a.Cameras)
+		}
+	}
+	details := "clients=" + strconv.Itoa(len(req.Access))
+	if nAll < len(req.Access) {
+		details += ", all_cameras=" + strconv.Itoa(nAll) + ", selected_cameras=" + strconv.Itoa(nCams)
+	}
+	s.auditReq(r, "user_access", u.Username, details)
+	out, err := s.db.UserWithAccess(u.ID)
+	if err != nil {
+		internalError(w, err)
+		return
+	}
+	writeJSON(w, out)
 }
 
 func (s *Server) handleUserDelete(w http.ResponseWriter, r *http.Request) {

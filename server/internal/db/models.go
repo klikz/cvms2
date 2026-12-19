@@ -26,6 +26,32 @@ type User struct {
 	// nil = server default, 0 = never, n = minutes.
 	ViewerIdleMinutes *int    `json:"viewer_idle_minutes"`
 	Clients           []int64 `json:"clients"`
+	// Access is the per-client detail of Clients (same order).
+	Access []ClientAccess `json:"access"`
+}
+
+// ClientAccess is what a user may view of one client: every camera
+// (All, including cameras added later) or only the listed Cameras.
+type ClientAccess struct {
+	ClientID int64   `json:"client_id"`
+	All      bool    `json:"all"`
+	Cameras  []int64 `json:"cameras"`
+}
+
+// Access maps permitted client ids to the allowed camera ids of that
+// client; a nil camera set means every camera of the client.
+type Access map[int64]map[int64]bool
+
+// Client reports whether the user may view the client at all.
+func (a Access) Client(id int64) bool {
+	_, ok := a[id]
+	return ok
+}
+
+// Camera reports whether the user may view a camera of a client.
+func (a Access) Camera(clientID, camID int64) bool {
+	cams, ok := a[clientID]
+	return ok && (cams == nil || cams[camID])
 }
 
 // Roles.
@@ -82,33 +108,94 @@ func (d *DB) Users() ([]*User, error) {
 		return nil, err
 	}
 	var out []*User
-	byID := map[int64]*User{}
 	for rows.Next() {
 		u, err := scanUser(rows)
 		if err != nil {
 			rows.Close()
 			return nil, err
 		}
-		u.Clients = []int64{}
 		out = append(out, u)
-		byID[u.ID] = u
 	}
 	rows.Close()
-	prow, err := d.Query(`SELECT user_id, client_id FROM permissions`)
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	all, err := d.accessList(0)
 	if err != nil {
 		return nil, err
 	}
-	defer prow.Close()
-	for prow.Next() {
-		var uid, cid int64
-		if err := prow.Scan(&uid, &cid); err != nil {
+	for _, u := range out {
+		u.setAccess(all[u.ID])
+	}
+	return out, nil
+}
+
+// UserWithAccess loads a user with its permitted clients.
+func (d *DB) UserWithAccess(id int64) (*User, error) {
+	u, err := d.UserByID(id)
+	if err != nil {
+		return nil, err
+	}
+	all, err := d.accessList(id)
+	if err != nil {
+		return nil, err
+	}
+	u.setAccess(all[u.ID])
+	return u, nil
+}
+
+func (u *User) setAccess(list []ClientAccess) {
+	u.Clients, u.Access = []int64{}, []ClientAccess{}
+	for _, a := range list {
+		u.Clients = append(u.Clients, a.ClientID)
+		u.Access = append(u.Access, a)
+	}
+}
+
+// accessList loads permissions by user, of one user (userID > 0) or all.
+func (d *DB) accessList(userID int64) (map[int64][]ClientAccess, error) {
+	where, args := "", []any{}
+	if userID > 0 {
+		where, args = ` WHERE user_id=?`, []any{userID}
+	}
+	rows, err := d.Query(`SELECT user_id, client_id, all_cameras FROM permissions`+where+` ORDER BY user_id, client_id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	out := map[int64][]ClientAccess{}
+	for rows.Next() {
+		var uid int64
+		var a ClientAccess
+		var all int
+		if err := rows.Scan(&uid, &a.ClientID, &all); err != nil {
+			rows.Close()
 			return nil, err
 		}
-		if u := byID[uid]; u != nil {
-			u.Clients = append(u.Clients, cid)
+		a.All, a.Cameras = all == 1, []int64{}
+		out[uid] = append(out[uid], a)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	crows, err := d.Query(`SELECT user_id, client_id, camera_id FROM permission_cameras`+where+` ORDER BY camera_id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer crows.Close()
+	for crows.Next() {
+		var uid, cid, camID int64
+		if err := crows.Scan(&uid, &cid, &camID); err != nil {
+			return nil, err
+		}
+		list := out[uid]
+		for i := range list {
+			if list[i].ClientID == cid && !list[i].All {
+				list[i].Cameras = append(list[i].Cameras, camID)
+			}
 		}
 	}
-	return out, prow.Err()
+	return out, crows.Err()
 }
 
 // CreateUser inserts a user.
@@ -154,40 +241,78 @@ func (d *DB) CountAdmins() (int, error) {
 	return n, err
 }
 
-// SetPermissions replaces the clients a user may view.
+// SetPermissions replaces the clients a user may view, each with every
+// camera.
 func (d *DB) SetPermissions(userID int64, clientIDs []int64) error {
+	list := make([]ClientAccess, 0, len(clientIDs))
+	for _, c := range clientIDs {
+		list = append(list, ClientAccess{ClientID: c, All: true})
+	}
+	return d.SetAccess(userID, list)
+}
+
+// SetAccess replaces what a user may view. Unknown clients are skipped,
+// cameras not belonging to their client are ignored, and a client limited
+// to no camera at all is not granted.
+func (d *DB) SetAccess(userID int64, list []ClientAccess) error {
 	tx, err := d.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	// permission_cameras rows go with them (ON DELETE CASCADE)
 	if _, err := tx.Exec(`DELETE FROM permissions WHERE user_id=?`, userID); err != nil {
 		return err
 	}
-	for _, c := range clientIDs {
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO permissions(user_id, client_id) SELECT ?, id FROM clients WHERE id=?`, userID, c); err != nil {
+	for _, a := range list {
+		if !a.All && len(a.Cameras) == 0 {
+			continue
+		}
+		res, err := tx.Exec(`INSERT OR IGNORE INTO permissions(user_id, client_id, all_cameras) SELECT ?, id, ? FROM clients WHERE id=?`, userID, boolInt(a.All), a.ClientID)
+		if err != nil {
 			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 || a.All {
+			continue
+		}
+		granted := 0
+		for _, cam := range a.Cameras {
+			res, err := tx.Exec(`INSERT OR IGNORE INTO permission_cameras(user_id, client_id, camera_id) SELECT ?, client_id, id FROM cameras WHERE id=? AND client_id=?`, userID, cam, a.ClientID)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				granted++
+			}
+		}
+		if granted == 0 {
+			if _, err := tx.Exec(`DELETE FROM permissions WHERE user_id=? AND client_id=?`, userID, a.ClientID); err != nil {
+				return err
+			}
 		}
 	}
 	return tx.Commit()
 }
 
-// PermittedClients returns the client ids a user may view.
-func (d *DB) PermittedClients(userID int64) (map[int64]bool, error) {
-	rows, err := d.Query(`SELECT client_id FROM permissions WHERE user_id=?`, userID)
+// UserAccess returns what a user may view.
+func (d *DB) UserAccess(userID int64) (Access, error) {
+	all, err := d.accessList(userID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := map[int64]bool{}
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
+	out := Access{}
+	for _, a := range all[userID] {
+		if a.All {
+			out[a.ClientID] = nil
+			continue
 		}
-		out[id] = true
+		cams := make(map[int64]bool, len(a.Cameras))
+		for _, c := range a.Cameras {
+			cams[c] = true
+		}
+		out[a.ClientID] = cams
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // ---------------------------------------------------------------- sessions

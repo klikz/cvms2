@@ -110,7 +110,9 @@ func (s *Server) Handler() http.Handler {
 
 				r.Get("/users", s.handleUsers)
 				r.Post("/users", s.handleUserCreate)
+				r.Get("/users/{id}", s.handleUser)
 				r.Put("/users/{id}", s.handleUserUpdate)
+				r.Put("/users/{id}/access", s.handleUserAccess)
 				r.Delete("/users/{id}", s.handleUserDelete)
 
 				r.Get("/streams", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, s.hub.StreamsDebug()) })

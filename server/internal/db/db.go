@@ -75,6 +75,13 @@ CREATE TABLE IF NOT EXISTS permissions (
 	client_id INTEGER NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
 	PRIMARY KEY (user_id, client_id)
 );
+CREATE TABLE IF NOT EXISTS permission_cameras (
+	user_id   INTEGER NOT NULL,
+	client_id INTEGER NOT NULL,
+	camera_id INTEGER NOT NULL REFERENCES cameras(id) ON DELETE CASCADE,
+	PRIMARY KEY (user_id, camera_id),
+	FOREIGN KEY (user_id, client_id) REFERENCES permissions(user_id, client_id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS layouts (
 	id         INTEGER PRIMARY KEY AUTOINCREMENT,
 	user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -135,6 +142,9 @@ func migrateColumns(sdb *sql.DB) error {
 	for _, c := range []struct{ table, column, def string }{
 		{"users", "viewer_idle_minutes", "INTEGER"},
 		{"clients", "token_pending", "INTEGER NOT NULL DEFAULT 0"},
+		// 1 = every camera of the client (also ones added later),
+		// 0 = only the cameras listed in permission_cameras.
+		{"permissions", "all_cameras", "INTEGER NOT NULL DEFAULT 1"},
 	} {
 		has, err := hasColumn(sdb, c.table, c.column)
 		if err != nil {
