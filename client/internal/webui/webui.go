@@ -495,6 +495,7 @@ func (s *Server) handleCameras(w http.ResponseWriter, r *http.Request) {
 type cameraReq struct {
 	Name         string  `json:"name"`
 	Host         string  `json:"host"`
+	CamIP        string  `json:"cam_ip"`
 	ONVIFPort    int     `json:"onvif_port"`
 	Username     string  `json:"username"`
 	Password     *string `json:"password"`
@@ -593,6 +594,11 @@ func (s *Server) saveCamera(ctx context.Context, id string, req cameraReq) (conf
 		if u, err := url.Parse(mainURL); err == nil {
 			cam.Host = u.Hostname()
 		}
+	}
+	// the camera's own address, recorded by the NVR channel import; editor
+	// requests do not carry it, so an existing value survives an edit
+	if ip := strings.TrimSpace(req.CamIP); ip != "" {
+		cam.CamIP = ip
 	}
 	if cam.Name == "" {
 		cam.Name = cam.Host

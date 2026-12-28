@@ -281,6 +281,9 @@
           // the stream this camera is actually served from; for NVR channels
           // this is that camera's own channel URL on the recorder
           cam.main.url ? el("span", { class: "viewer-url", title: cam.main.url }, cam.main.url) : null,
+          // cameras pulled through an NVR: the camera's own address, so the
+          // viewer also shows where the camera really sits
+          cam.cam_ip ? el("span", { class: "badge badge-accent badge-camip", title: t("viewer.cam_ip") }, cam.cam_ip) : null,
           cam.main.width ? el("span", { class: "badge" }, fmt.res(cam.main.width, cam.main.height)) : null,
           CVMS.codecBadge(cam.main.codec),
           btn({ icon: "x", kind: "ghost", onClick: close })),

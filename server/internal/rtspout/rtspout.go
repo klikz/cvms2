@@ -32,6 +32,9 @@ import (
 // Feed is one subscription to a camera stream.
 type Feed interface {
 	Frames() <-chan hub.Frame
+	// Release returns the memory accounting of a frame read from Frames;
+	// consumers must call it after every read.
+	Release(hub.Frame)
 	Done() <-chan struct{}
 	Close()
 }
@@ -298,6 +301,7 @@ func (s *Server) firstFrame(m *mount, cam *db.Camera) (Feed, hub.Frame, error) {
 		for {
 			select {
 			case f := <-feed.Frames():
+				feed.Release(f)
 				if !f.Key || f.SPS == nil || f.PPS == nil || (f.Codec == protocol.CodecH265 && f.VPS == nil) {
 					continue
 				}
@@ -387,6 +391,7 @@ func (s *Server) pump(m *mount, cam *db.Camera) {
 		stall.Reset(stallTimeout)
 		select {
 		case f = <-feed.Frames():
+			feed.Release(f)
 			if f.Codec != codec {
 				return // readers reconnect and get a new description
 			}

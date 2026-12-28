@@ -94,6 +94,7 @@
   "grid.no_image": "Rasm olinmadi",
   "grid.loading": "Yuklanmoqda...",
   "grid.updated": "Yangilandi: {time}",
+  "viewer.cam_ip": "Kameraning o'z manzili (oqim NVR orqali olinmoqda)",
   "player.connecting": "Ulanmoqda...",
   "player.reconnecting": "Qayta ulanmoqda...",
   "player.no_video": "Video kelmayapti",

@@ -4,6 +4,8 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -12,6 +14,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -28,32 +31,59 @@ import (
 
 // Server holds API dependencies.
 type Server struct {
-	cfg     *config.Config
-	db      *db.DB
-	hub     *hub.Hub
-	rtc     *stream.WebRTC
-	limiter *loginlimit.Limiter
-	web     fs.FS
-	version string
-	auditCh chan *db.AuditEntry
-	spec    svc.Spec
-	rtsp    RTSPOutput // nil when RTSP output is not running
+	cfg      *config.Config
+	db       *db.DB
+	hub      *hub.Hub
+	rtc      *stream.WebRTC
+	limiter  *loginlimit.Limiter
+	web      fs.FS
+	etags    map[string]string // path -> ETag of the embedded file
+	accCache *accessCache
+	version  string
+	auditCh  chan *db.AuditEntry
+	spec     svc.Spec
+	rtsp     RTSPOutput // nil when RTSP output is not running
 }
 
 // New creates the API server.
 func New(cfg *config.Config, d *db.DB, h *hub.Hub, rtc *stream.WebRTC, web fs.FS, version string) *Server {
 	s := &Server{
-		cfg:     cfg,
-		db:      d,
-		hub:     h,
-		rtc:     rtc,
-		web:     web,
-		version: version,
-		limiter: loginlimit.New(cfg.LoginMaxAttempts, time.Duration(cfg.LoginBlockMinutes)*time.Minute, time.Duration(cfg.LoginBlockMinutes)*time.Minute),
-		auditCh: make(chan *db.AuditEntry, 4096),
+		cfg:      cfg,
+		db:       d,
+		hub:      h,
+		rtc:      rtc,
+		web:      web,
+		etags:    etagMap(web),
+		accCache: newAccessCache(accessCacheTTL),
+		version:  version,
+		limiter:  loginlimit.New(cfg.LoginMaxAttempts, time.Duration(cfg.LoginBlockMinutes)*time.Minute, time.Duration(cfg.LoginBlockMinutes)*time.Minute),
+		auditCh:  make(chan *db.AuditEntry, 4096),
 	}
 	go s.auditWriter()
 	return s
+}
+
+// etagMap computes a content ETag for every embedded file once, at startup:
+// the files are immutable inside the binary, so the ETags only change when
+// the server is updated. A nil FS (tests) simply yields no ETags.
+func etagMap(fsys fs.FS) map[string]string {
+	out := map[string]string{}
+	if fsys == nil {
+		return out
+	}
+	fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		b, err := fs.ReadFile(fsys, p)
+		if err != nil {
+			return nil
+		}
+		sum := sha256.Sum256(b)
+		out[p] = `"` + hex.EncodeToString(sum[:8]) + `"`
+		return nil
+	})
+	return out
 }
 
 // Handler builds the router.
@@ -126,6 +156,20 @@ func (s *Server) Handler() http.Handler {
 	static := http.FileServer(http.FS(s.web))
 	r.Get("/*", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-cache")
+		p := strings.TrimPrefix(r.URL.Path, "/")
+		if p == "" {
+			p = "index.html"
+		}
+		// the embedded files never change inside a running binary: with the
+		// ETag every reload after the first becomes a cheap 304 instead of
+		// re-downloading the whole UI
+		if tag, ok := s.etags[p]; ok {
+			w.Header().Set("ETag", tag)
+			if inm := r.Header.Get("If-None-Match"); inm == tag || inm == "*" {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+		}
 		static.ServeHTTP(w, r)
 	})
 	return r
@@ -223,10 +267,36 @@ func (s *Server) audit(u *db.User, ip, action, target, details string) {
 	}
 }
 
+// audit batch settings: opening or closing a grid queues a burst of
+// view_start/view_stop entries; one INSERT each would serialize on the
+// single database connection, so the writer flushes in batches.
+const (
+	auditBatchMax   = 256
+	auditBatchDelay = 200 * time.Millisecond
+)
+
 func (s *Server) auditWriter() {
-	for e := range s.auditCh {
-		if err := s.db.AddAudit(e); err != nil {
+	batch := make([]*db.AuditEntry, 0, 64)
+	flush := func() {
+		if len(batch) == 0 {
+			return
+		}
+		if err := s.db.AddAudits(batch); err != nil {
 			log.Printf("audit: %v", err)
+		}
+		batch = batch[:0]
+	}
+	tick := time.NewTicker(auditBatchDelay)
+	defer tick.Stop()
+	for {
+		select {
+		case e := <-s.auditCh:
+			batch = append(batch, e)
+			if len(batch) >= auditBatchMax {
+				flush()
+			}
+		case <-tick.C:
+			flush()
 		}
 	}
 }
@@ -236,3 +306,74 @@ func (s *Server) auditReq(r *http.Request, action, target, details string) {
 }
 
 func isNotFound(err error) bool { return errors.Is(err, db.ErrNotFound) }
+
+// ---------------------------------------------------------------- access cache
+
+// accessCacheTTL is how long a user's permission set is memoized. Snapshot
+// thumbnails, /api/info and /api/clients ask for it on every request and the
+// database is a single connection, so the lookups are batched into one
+// short-lived cache instead. Permissions change rarely; a revocation takes
+// effect at the latest after the TTL.
+const accessCacheTTL = 5 * time.Second
+
+type accessEntry struct {
+	at  time.Time
+	acc db.Access
+}
+
+type accessCache struct {
+	mu    sync.Mutex
+	ttl   time.Duration
+	byUID map[int64]accessEntry
+}
+
+func newAccessCache(ttl time.Duration) *accessCache {
+	return &accessCache{ttl: ttl, byUID: map[int64]accessEntry{}}
+}
+
+func (c *accessCache) get(userID int64) (db.Access, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.byUID[userID]
+	if !ok || time.Since(e.at) > c.ttl {
+		return nil, false
+	}
+	return e.acc, true
+}
+
+func (c *accessCache) put(userID int64, acc db.Access) {
+	c.mu.Lock()
+	c.byUID[userID] = accessEntry{at: time.Now(), acc: acc}
+	c.mu.Unlock()
+}
+
+func (c *accessCache) invalidate(userID int64) {
+	c.mu.Lock()
+	delete(c.byUID, userID)
+	c.mu.Unlock()
+}
+
+// invalidateAll drops every entry: a client or user deletion cascades to
+// permission rows of other users.
+func (c *accessCache) invalidateAll() {
+	c.mu.Lock()
+	c.byUID = map[int64]accessEntry{}
+	c.mu.Unlock()
+}
+
+// userAccess returns what the user may see, from the short-lived cache.
+// Admins do not need it and callers skip them.
+func (s *Server) userAccess(u *db.User) (db.Access, error) {
+	if acc, ok := s.accCache.get(u.ID); ok {
+		return acc, nil
+	}
+	allowed, err := s.db.UserAccess(u.ID)
+	if err != nil {
+		return nil, err
+	}
+	if allowed == nil {
+		allowed = db.Access{}
+	}
+	s.accCache.put(u.ID, allowed)
+	return allowed, nil
+}

@@ -238,6 +238,7 @@ type pipeEntry struct {
 	final   bool          // a GPU pipeline, or no GPU candidates: never re-checked
 	retryAt time.Time     // when a CPU fallback is checked again
 	backoff time.Duration // next retry delay
+	probing bool          // a background verification is running for this key
 }
 
 var (
@@ -255,17 +256,38 @@ const (
 // PickPipeline returns the pipeline to use. hwaccel is auto | cuda | qsv |
 // vaapi | d3d11va | none; encoder is auto or a specific H.264 encoder.
 // With auto every candidate is verified with a real H.265 decode + H.264
-// encode, so a GPU without drivers falls back cleanly. Results are cached;
-// a CPU fallback is re-checked with backoff (1 min .. 30 min), because at
-// boot an OS service can start before the GPU driver is ready.
+// encode, so a GPU without drivers falls back cleanly.
+//
+// The verification runs in the background and callers never wait for it:
+// they get the cached pipeline (CPU until a GPU is proven). Running the
+// tests under the cache lock would block every status endpoint and stream
+// start on one slow ffmpeg probe. Results are cached; a CPU fallback is
+// re-checked with backoff (1 min .. 30 min), because at boot an OS service
+// can start before the GPU driver is ready.
 func PickPipeline(ffmpeg, hwaccel, encoder, device string) Pipeline {
 	key := ffmpeg + "|" + hwaccel + "|" + encoder + "|" + device
 	pipeMu.Lock()
-	defer pipeMu.Unlock()
 	e, ok := pipeCache[key]
-	if ok && (e.final || time.Now().Before(e.retryAt)) {
-		return e.p
+	if !ok {
+		e = &pipeEntry{p: cpuPipeline, backoff: retryFirst}
+		pipeCache[key] = e
 	}
+	if e.final || e.probing || time.Now().Before(e.retryAt) {
+		p := e.p
+		pipeMu.Unlock()
+		return p
+	}
+	e.probing = true
+	p := e.p
+	pipeMu.Unlock()
+	go probePipeline(key, ffmpeg, hwaccel, encoder, device, !ok)
+	return p
+}
+
+// probePipeline verifies the GPU candidates for one key in the background
+// and commits the result to the cache. Exactly one probe runs per key;
+// first reports that no entry existed before (for one-time logging).
+func probePipeline(key, ffmpeg, hwaccel, encoder, device string, first bool) {
 	p := cpuPipeline
 	if encoder != "" && encoder != "auto" && (hwaccel == "none" || hwaccel == "cpu") {
 		p = Pipeline{Name: "CPU → " + encoder, Encoder: encoder}
@@ -275,7 +297,7 @@ func PickPipeline(ffmpeg, hwaccel, encoder, device string) Pipeline {
 	found := false
 	for _, c := range cands {
 		if err := testPipeline(ffmpeg, clip, c); err != nil {
-			if !ok { // log reasons once, not on every retry
+			if first { // log reasons once, not on every retry
 				log.Printf("ffmpeg: GPU pipeline %q unavailable: %v", c.Name, err)
 			}
 			continue
@@ -283,19 +305,28 @@ func PickPipeline(ffmpeg, hwaccel, encoder, device string) Pipeline {
 		p, found = c, true
 		break
 	}
-	if !ok {
-		e = &pipeEntry{backoff: retryFirst}
-		pipeCache[key] = e
-	} else if found {
-		log.Printf("ffmpeg: GPU became available, switching to %q", p.Name)
+	pipeMu.Lock()
+	defer pipeMu.Unlock()
+	e := pipeCache[key]
+	if e == nil {
+		return
 	}
+	gpuBefore := e.p.GPU()
 	e.p = p
 	e.final = found || len(cands) == 0
+	e.probing = false
 	if !e.final {
 		e.retryAt = time.Now().Add(e.backoff)
 		e.backoff = min(e.backoff*2, retryMax)
+	} else if found {
+		// the warmup log at boot may still have shown the CPU fallback while
+		// this probe ran; report the verified pipeline once it is known
+		if first {
+			log.Printf("ffmpeg: GPU pipeline verified: %q", p.Name)
+		} else if !gpuBefore {
+			log.Printf("ffmpeg: GPU became available, switching to %q", p.Name)
+		}
 	}
-	return p
 }
 
 // clipPath creates a tiny H.265 test clip once (H.264 if libx265 is missing).

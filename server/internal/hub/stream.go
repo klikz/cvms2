@@ -4,6 +4,7 @@ import (
 	"log"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cvms/server/internal/db"
@@ -35,10 +36,30 @@ type Viewer struct {
 	// Codec is what this viewer receives: h264 or h265.
 	Codec  string
 	h265OK bool // the browser can decode H.265
+	queued atomic.Int64
 }
+
+// viewerQueueBytes caps the video buffered per viewer: a stalled browser
+// must not pile up megabytes of 4K keyframes. The frame count alone does not
+// bound the memory, because a 4K keyframe is ~2 MB.
+const viewerQueueBytes = 8 << 20
 
 // Frames returns the frame channel.
 func (v *Viewer) Frames() <-chan Frame { return v.ch }
+
+// Release returns the memory accounting of a frame read from Frames. Every
+// consumer must call it after each read, or the viewer would believe its
+// buffer stays full and drop everything until the next keyframe.
+func (v *Viewer) Release(f Frame) { v.queued.Add(-auBytes(f.AU)) }
+
+// auBytes is the approximate serialized size of an access unit.
+func auBytes(au media.AU) int64 {
+	n := int64(len(au)) * 4 // start codes
+	for _, nal := range au {
+		n += int64(len(nal))
+	}
+	return n
+}
 
 // Done is closed when the hub drops the viewer.
 func (v *Viewer) Done() <-chan struct{} { return v.done }
@@ -53,10 +74,17 @@ func (v *Viewer) push(f Frame) {
 		}
 		v.needKey = false
 	}
+	n := auBytes(f.AU)
+	if v.queued.Add(n) > viewerQueueBytes {
+		v.queued.Add(-n)
+		v.needKey = true // too much buffered: drop until next keyframe
+		return
+	}
 	select {
 	case v.ch <- f:
 	default:
-		v.needKey = true // viewer too slow: drop until next keyframe
+		v.queued.Add(-n)
+		v.needKey = true // channel buffer full: drop until next keyframe
 	}
 }
 
@@ -97,7 +125,20 @@ type stream struct {
 	gotFirst    bool      // the current run delivered a frame
 	lastAttempt time.Time
 	lastErr     string
+	fails       int // consecutive failed runs; drives the retry backoff
 	idleTimer   *time.Timer
+}
+
+// retryAfterLocked is how long to wait before restarting a failed run: 5 s,
+// doubling per consecutive failure up to a minute. A camera that keeps dying
+// must not be probed every 5 s forever — each attempt costs the client an
+// ffprobe plus an RTSP session. Requires stream.mu.
+func (s *stream) retryAfterLocked() time.Duration {
+	d := 5 * time.Second << min(s.fails, 4)
+	if d > time.Minute {
+		d = time.Minute
+	}
+	return d
 }
 
 // Subscribe adds a viewer. h265OK tells whether the browser can decode
@@ -442,6 +483,7 @@ func (h *Hub) onStreamError(c *conn, m protocol.StreamError) {
 	log.Printf("stream cam=%d %s error: %s", s.key.cam, s.key.profile, m.Error)
 	s.mu.Lock()
 	s.lastErr = m.Error
+	s.fails++ // drives the watchdog's retry backoff
 	s.mu.Unlock()
 	h.mu.Lock()
 	h.stopLocked(s, false)
@@ -488,7 +530,10 @@ func (h *Hub) deliver(s *stream, r *run, codec string, au media.AU, ts int64) {
 		return
 	}
 	s.lastFrame = time.Now()
-	s.gotFirst = true
+	if !s.gotFirst {
+		s.gotFirst = true
+		s.fails = 0 // the run is healthy again: reset the retry backoff
+	}
 	if codec == protocol.CodecH264 {
 		s.last264 = s.lastFrame
 	}

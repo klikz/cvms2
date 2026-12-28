@@ -28,6 +28,7 @@ type fakeFeed struct {
 }
 
 func (f *fakeFeed) Frames() <-chan hub.Frame { return f.frames }
+func (f *fakeFeed) Release(hub.Frame)        {} // the fake has no queue accounting
 func (f *fakeFeed) Done() <-chan struct{}    { return f.done }
 func (f *fakeFeed) Close()                   { f.once.Do(func() { close(f.done) }) }
 

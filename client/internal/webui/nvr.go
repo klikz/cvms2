@@ -127,7 +127,7 @@ func (s *Server) handleNVRAdd(w http.ResponseWriter, r *http.Request) {
 			if req.Mode == "direct" {
 				res = s.nvrDirect(r.Context(), ch, name, req.CamUsername, req.CamPassword)
 			} else {
-				res = s.nvrThrough(r.Context(), rec, req.RTSPPort, ch.ID, name, req.user(), req.Password, req.Model)
+				res = s.nvrThrough(r.Context(), rec, req.RTSPPort, ch.ID, name, req.user(), req.Password, req.Model, ch.IP)
 			}
 			res.Host, res.Port = host, ch.ID
 			results[i] = res
@@ -147,13 +147,16 @@ func (s *Server) handleNVRAdd(w http.ResponseWriter, r *http.Request) {
 }
 
 // nvrThrough saves a channel whose streams come from the recorder. ONVIFPort
-// stays 0 so many channels of one NVR do not collide in onvifAdded.
-func (s *Server) nvrThrough(ctx context.Context, rec nvr.Recorder, rtspPort, ch int, name, user, pass, model string) bulkResult {
+// stays 0 so many channels of one NVR do not collide in onvifAdded. camIP is
+// the camera's own address from the channel list (empty for analog channels);
+// it is stored so the viewer can show where the camera really sits.
+func (s *Server) nvrThrough(ctx context.Context, rec nvr.Recorder, rtspPort, ch int, name, user, pass, model, camIP string) bulkResult {
 	var res bulkResult
 	p := pass
 	cam, probeErr, err := s.saveCamera(ctx, "", cameraReq{
 		Name: name, Host: rec.Host(), Username: user, Password: &p,
 		Manufacturer: vendorName[rec.Vendor()], Model: model,
+		CamIP:        camIP,
 		MainURL:      rec.MainURL(rtspPort, ch),
 		SubURL:       rec.SubURL(rtspPort, ch),
 		MainSnapshot: rec.SnapshotURL(ch),

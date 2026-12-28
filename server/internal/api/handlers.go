@@ -32,7 +32,7 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r)
 	var allowed db.Access
 	if !u.IsAdmin() {
-		allowed, _ = s.db.UserAccess(u.ID)
+		allowed, _ = s.userAccess(u)
 		if allowed == nil {
 			allowed = db.Access{}
 		}
@@ -101,7 +101,7 @@ func (s *Server) visibleClients(u *db.User) ([]*clientView, error) {
 	}
 	var allowed db.Access
 	if !u.IsAdmin() {
-		if allowed, err = s.db.UserAccess(u.ID); err != nil {
+		if allowed, err = s.userAccess(u); err != nil {
 			return nil, err
 		}
 	}
@@ -190,6 +190,8 @@ func (s *Server) handleClientBlock(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleClientDelete(w http.ResponseWriter, r *http.Request) {
 	s.clientAction(w, r, "client_delete", s.hub.Delete)
+	// deleting a client cascades to every user's permission rows
+	s.accCache.invalidateAll()
 }
 
 // ---------------------------------------------------------------- cameras
@@ -231,7 +233,7 @@ func (s *Server) camera(w http.ResponseWriter, r *http.Request) *db.Camera {
 	}
 	u := userFrom(r)
 	if !u.IsAdmin() {
-		allowed, err := s.db.UserAccess(u.ID)
+		allowed, err := s.userAccess(u)
 		if err != nil || !allowed.Camera(cam.ClientID, cam.ID) {
 			apiError(w, http.StatusForbidden, "forbidden", "no access to this camera")
 			return nil
@@ -346,6 +348,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer ws.Close()
+	// browsers send nothing but control frames here; cap data messages so a
+	// confused client cannot make the read loop allocate without bound
+	ws.SetReadLimit(64 << 10)
 	ch, unsub := s.hub.Events.Subscribe()
 	defer unsub()
 	closed := make(chan struct{})
@@ -614,6 +619,7 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 			internalError(w, err)
 			return
 		}
+		s.accCache.invalidate(u.ID)
 		changes = append(changes, "clients="+strconv.Itoa(len(req.Clients)))
 	}
 	s.auditReq(r, "user_update", u.Username, strings.Join(changes, ", "))
@@ -651,6 +657,7 @@ func (s *Server) handleUserAccess(w http.ResponseWriter, r *http.Request) {
 		internalError(w, err)
 		return
 	}
+	s.accCache.invalidate(u.ID)
 	nCams, nAll := 0, 0
 	for _, a := range req.Access {
 		if a.All {
@@ -692,6 +699,7 @@ func (s *Server) handleUserDelete(w http.ResponseWriter, r *http.Request) {
 		internalError(w, err)
 		return
 	}
+	s.accCache.invalidate(u.ID)
 	s.auditReq(r, "user_delete", u.Username, "")
 	writeJSON(w, okResp)
 }

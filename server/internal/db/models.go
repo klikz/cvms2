@@ -762,6 +762,39 @@ func (d *DB) AddAudit(e *AuditEntry) error {
 	return err
 }
 
+// AddAudits inserts a batch of audit entries in one transaction, so a burst
+// of view_start/view_stop does not serialize hundreds of single INSERTs on
+// the one database connection.
+func (d *DB) AddAudits(list []*AuditEntry) error {
+	if len(list) == 0 {
+		return nil
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	stmt, err := tx.Prepare(`INSERT INTO audit_logs(ts, user_id, username, ip, action, target, details) VALUES(?,?,?,?,?,?,?)`)
+	if err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	for _, e := range list {
+		if e.TS == 0 {
+			e.TS = Now()
+		}
+		if _, err := stmt.Exec(e.TS, e.UserID, e.Username, e.IP, e.Action, e.Target, e.Details); err != nil {
+			_ = stmt.Close()
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	if err := stmt.Close(); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
 // AuditFilter filters audit queries.
 type AuditFilter struct {
 	Username string

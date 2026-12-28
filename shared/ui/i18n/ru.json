@@ -94,6 +94,7 @@
   "grid.no_image": "Нет изображения",
   "grid.loading": "Загрузка...",
   "grid.updated": "Обновлено: {time}",
+  "viewer.cam_ip": "Собственный адрес камеры (её поток идёт через NVR)",
   "player.connecting": "Подключение...",
   "player.reconnecting": "Переподключение...",
   "player.no_video": "Нет видео",

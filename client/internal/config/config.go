@@ -30,9 +30,14 @@ type Stream struct {
 
 // Camera is one configured camera.
 type Camera struct {
-	ID        string `yaml:"id" json:"id"`
-	Name      string `yaml:"name" json:"name"`
-	Host      string `yaml:"host" json:"host"`
+	ID   string `yaml:"id" json:"id"`
+	Name string `yaml:"name" json:"name"`
+	Host string `yaml:"host" json:"host"`
+	// CamIP is the camera's own address when its streams are pulled through
+	// an NVR (taken from the recorder's channel list). The viewer shows it
+	// next to the NVR stream URL; empty for directly added cameras and for
+	// analog channels.
+	CamIP     string `yaml:"cam_ip,omitempty" json:"cam_ip,omitempty"`
 	ONVIFPort int    `yaml:"onvif_port,omitempty" json:"onvif_port"`
 	Username  string `yaml:"username,omitempty" json:"username"`
 	// Password is plain text in memory and encrypted ("enc:...") on disk.

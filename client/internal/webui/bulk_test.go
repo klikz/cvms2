@@ -1,6 +1,9 @@
 package webui
 
-import "testing"
+import (
+	"context"
+	"testing"
+)
 
 func TestParseRange(t *testing.T) {
 	cases := map[string]int{
@@ -24,5 +27,38 @@ func TestParseRange(t *testing.T) {
 	ips, _ := parseRange("192.168.1.10-12")
 	if ips[0].String() != "192.168.1.10" || ips[2].String() != "192.168.1.12" {
 		t.Fatalf("%v", ips)
+	}
+}
+
+// The NVR channel import records the camera's own address; editor requests
+// do not carry it and must not wipe the stored value.
+func TestSaveCameraCamIP(t *testing.T) {
+	s := testServer(t)
+	cam, _, err := s.saveCamera(context.Background(), "", cameraReq{
+		Name: "NVR CH 3", Username: "admin", MainURL: "rtsp://127.0.0.1:1/live", CamIP: "10.9.8.7",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cam.CamIP != "10.9.8.7" {
+		t.Fatalf("CamIP = %q, want 10.9.8.7", cam.CamIP)
+	}
+	cam2, _, err := s.saveCamera(context.Background(), cam.ID, cameraReq{
+		Name: "NVR CH 3", Username: "admin", MainURL: "rtsp://127.0.0.1:1/live",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cam2.CamIP != "10.9.8.7" {
+		t.Fatalf("edit lost CamIP: %q", cam2.CamIP)
+	}
+	cam3, _, err := s.saveCamera(context.Background(), "", cameraReq{
+		Name: "Direct", Username: "admin", MainURL: "rtsp://127.0.0.1:2/live",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cam3.CamIP != "" {
+		t.Fatalf("direct camera CamIP = %q, want empty", cam3.CamIP)
 	}
 }

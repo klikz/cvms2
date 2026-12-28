@@ -75,6 +75,9 @@ func ServeMSE(w http.ResponseWriter, r *http.Request, h *hub.Hub, v *hub.Viewer,
 			onEnd()
 		}
 	}()
+	// browsers send nothing but control frames on this socket; cap data
+	// messages so a confused client cannot make the read loop allocate
+	ws.SetReadLimit(64 << 10)
 	closed := make(chan struct{})
 	go func() {
 		defer close(closed)
@@ -132,6 +135,7 @@ func ServeMSE(w http.ResponseWriter, r *http.Request, h *hub.Hub, v *hub.Viewer,
 				return
 			}
 		case fr := <-v.Frames():
+			v.Release(fr)
 			f := fr
 			if !inited {
 				if !f.Key || f.SPS == nil || f.PPS == nil || (f.Codec == "h265" && f.VPS == nil) {

@@ -150,7 +150,10 @@ func (h *Hub) watchdog() {
 			limit = firstFrameAfter
 		}
 		stale := running && now.Sub(s.lastFrame) > limit
-		retry := !running && now.Sub(s.lastAttempt) >= 5*time.Second
+		if stale {
+			s.fails++ // a stalled run counts as a failure for the backoff
+		}
+		retry := !running && now.Sub(s.lastAttempt) >= s.retryAfterLocked()
 		// H.264 viewers of an H.265 run depend on the server transcoder:
 		// replace it when it stopped producing frames
 		if n > 0 && running && !stale && r.tc != nil && s.gotFirst && now.Sub(s.last264) > staleAfter {
@@ -314,6 +317,10 @@ func (h *Hub) Snapshot(ctx context.Context, cam *db.Camera, profile string, prev
 const (
 	snapshotTimeout = 20 * time.Second
 	previewTimeout  = 6 * time.Second
+	// snapCacheMaxBytes: a camera's native JPEG snapshot can be megabytes;
+	// larger ones are served to the requesting viewer but not kept in the
+	// cache, so a few 4K snapshots cannot eat the server's memory.
+	snapCacheMaxBytes = 4 << 20
 )
 
 // startSnapshotLocked asks the client for a snapshot. The request finishes
@@ -344,7 +351,9 @@ func (h *Hub) startSnapshotLocked(cam *db.Camera, profile, key string) *snapCall
 		delete(h.snaps, id)
 		delete(h.snapInflight, key)
 		if res.err == nil {
-			h.snapCache[key] = snapEntry{data: res.data, at: time.Now()}
+			if len(res.data) <= snapCacheMaxBytes {
+				h.snapCache[key] = snapEntry{data: res.data, at: time.Now()}
+			}
 		} else if e, ok := h.snapCache[key]; ok {
 			res = snapResult{data: e.data}
 		}

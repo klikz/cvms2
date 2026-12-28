@@ -94,6 +94,7 @@
   "grid.no_image": "No image",
   "grid.loading": "Loading...",
   "grid.updated": "Updated: {time}",
+  "viewer.cam_ip": "The camera's own address (its stream is pulled through the NVR)",
   "player.connecting": "Connecting...",
   "player.reconnecting": "Reconnecting...",
   "player.no_video": "No video",
