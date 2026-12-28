@@ -43,12 +43,18 @@ func JoinAnnexB(au AU) []byte {
 	for _, nal := range au {
 		n += 4 + len(nal)
 	}
-	out := make([]byte, 0, n)
+	return AppendAnnexB(make([]byte, 0, n), au)
+}
+
+// AppendAnnexB appends au to dst with 4-byte start codes and returns the
+// extended slice. Callers that build a larger buffer (for example a protocol
+// frame) use it to avoid the intermediate allocation JoinAnnexB needs.
+func AppendAnnexB(dst []byte, au AU) []byte {
 	for _, nal := range au {
-		out = append(out, 0, 0, 0, 1)
-		out = append(out, nal...)
+		dst = append(dst, 0, 0, 0, 1)
+		dst = append(dst, nal...)
 	}
-	return out
+	return dst
 }
 
 func trimTrailingZeros(b []byte) []byte {

@@ -4,6 +4,11 @@
 .tile.busy .refresh-dot { opacity: 1; }
 .viewer-body img { transition: none; }
 .viewer-foot { padding: 0 16px 12px; color: var(--text-3); font-size: var(--fs-xs); text-align: center; }
+/* viewer header: the camera's real stream URL beside the name (NVR channels
+   show their channel URL on the recorder); the name keeps its share, long
+   URLs shorten with an ellipsis and the full URL is in the tooltip */
+.viewer-head .viewer-title { flex: 0 1 auto; max-width: 45%; }
+.viewer-url { flex: 1 1 auto; min-width: 0; font-family: var(--mono); font-size: var(--fs-xs); color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .conn-card { display: flex; align-items: center; gap: var(--sp-4); }
 .conn-icon { width: 46px; height: 46px; border-radius: var(--r-lg); display: grid; place-items: center; flex: none; background: var(--surface-3); color: var(--text-2); }

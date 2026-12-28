@@ -278,6 +278,9 @@
       const onKey = (e) => { if (e.key === "Escape") close(); };
       const v = el("div", { class: "viewer" },
         el("div", { class: "viewer-head" }, el("span", { class: "dot " + (cam.online ? "ok" : "off") }), el("div", { class: "viewer-title" }, cam.name),
+          // the stream this camera is actually served from; for NVR channels
+          // this is that camera's own channel URL on the recorder
+          cam.main.url ? el("span", { class: "viewer-url", title: cam.main.url }, cam.main.url) : null,
           cam.main.width ? el("span", { class: "badge" }, fmt.res(cam.main.width, cam.main.height)) : null,
           CVMS.codecBadge(cam.main.codec),
           btn({ icon: "x", kind: "ghost", onClick: close })),

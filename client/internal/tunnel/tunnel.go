@@ -47,6 +47,11 @@ type Status struct {
 	Transcodes int       `json:"transcodes"`
 }
 
+// streamEntry identifies one running stream. The pointer is compared when a
+// stream ends, so a late finisher can never delete (or report on) a newer
+// stream that reuses the same id.
+type streamEntry struct{ cancel context.CancelFunc }
+
 // Tunnel is the server connection manager.
 type Tunnel struct {
 	store   *config.Store
@@ -58,7 +63,7 @@ type Tunnel struct {
 	conn    *conn
 	cancel  context.CancelFunc // aborts the current session, including a dial in progress
 	reset   chan struct{}
-	streams map[uint32]context.CancelFunc
+	streams map[uint32]*streamEntry
 
 	transcodes atomic.Int32
 	forced     atomic.Int32 // running "force H.264" transcodes
@@ -72,7 +77,7 @@ type Tunnel struct {
 
 // New creates the tunnel.
 func New(store *config.Store, cams *cameras.Manager, version string) *Tunnel {
-	t := &Tunnel{store: store, cams: cams, version: version, reset: make(chan struct{}, 1), streams: map[uint32]context.CancelFunc{},
+	t := &Tunnel{store: store, cams: cams, version: version, reset: make(chan struct{}, 1), streams: map[uint32]*streamEntry{},
 		statusPend: map[string]bool{}, statusKick: make(chan struct{}, 1)}
 	t.status.State = StateDisconnected
 	cams.OnStatusChange(t.queueCameraStatus)
@@ -346,39 +351,67 @@ func (t *Tunnel) handle(ctx context.Context, c *conn, env protocol.Envelope) err
 	return nil
 }
 
+// ---------------------------------------------------------------- frames
+
+// framePool recycles the buffers video frames are packed into: at 25-30 fps
+// per stream the allocation churn would otherwise be the main GC load.
+var framePool = sync.Pool{New: func() any { return make([]byte, 0, 64*1024) }}
+
+// newFrame returns a pooled buffer with at least hint bytes of capacity.
+func newFrame(hint int) []byte {
+	b := framePool.Get().([]byte)
+	if cap(b) < hint {
+		b = make([]byte, 0, max(hint, 64*1024))
+	}
+	return b[:0]
+}
+
+// putFrame returns a frame buffer to the pool. Oversized buffers are dropped
+// instead of kept, so one huge keyframe cannot pin megabytes per stream.
+func putFrame(b []byte) {
+	if cap(b) <= 8<<20 {
+		framePool.Put(b)
+	}
+}
+
 // ---------------------------------------------------------------- streams
 
 func (t *Tunnel) stopStream(id uint32) {
 	t.mu.Lock()
-	cancel := t.streams[id]
+	e := t.streams[id]
 	delete(t.streams, id)
 	t.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	if e != nil {
+		e.cancel()
 	}
 }
 
 func (t *Tunnel) stopAllStreams() {
 	t.mu.Lock()
-	for id, cancel := range t.streams {
-		cancel()
-		delete(t.streams, id)
+	for _, e := range t.streams {
+		e.cancel()
 	}
+	t.streams = map[uint32]*streamEntry{}
 	t.mu.Unlock()
 }
 
 func (t *Tunnel) startStream(parent context.Context, c *conn, m protocol.StreamStart) {
 	t.stopStream(m.StreamID)
 	ctx, cancel := context.WithCancel(parent)
+	e := &streamEntry{cancel: cancel}
 	t.mu.Lock()
-	t.streams[m.StreamID] = cancel
+	t.streams[m.StreamID] = e
 	t.mu.Unlock()
 	go func() {
 		defer cancel()
 		err := t.pushStream(ctx, c, m)
 		t.mu.Lock()
-		_, active := t.streams[m.StreamID]
-		delete(t.streams, m.StreamID)
+		// only our own entry: a newer stream with the same id may have
+		// replaced it, and then it is not ours to delete or report on
+		active := t.streams[m.StreamID] == e
+		if active {
+			delete(t.streams, m.StreamID)
+		}
 		t.mu.Unlock()
 		if active { // not stopped by the server: report the failure
 			msg := "stream ended"
@@ -551,6 +584,7 @@ func (t *Tunnel) runFFmpeg(ctx context.Context, c *conn, m protocol.StreamStart,
 	needKey := true
 	var lastAlive time.Time
 	params := media.ParamCache{Codec: outCodec}
+	hint := 64 * 1024 // frame buffer size hint, adjusted to the last frame
 	var (
 		dropped     int
 		lastDropLog time.Time
@@ -578,8 +612,14 @@ func (t *Tunnel) runFFmpeg(ctx context.Context, c *conn, m protocol.StreamStart,
 		if needKey && !key {
 			continue
 		}
-		frame := protocol.EncodeBin(protocol.BinVideo, m.StreamID, time.Now().UnixMicro(), media.JoinAnnexB(au))
+		// one pooled buffer for header + payload: a single pass over the
+		// NALs instead of JoinAnnexB + EncodeBin (two allocations, two copies)
+		frame := newFrame(hint)
+		frame = protocol.AppendBinHeader(frame, protocol.BinVideo, m.StreamID, time.Now().UnixMicro())
+		frame = media.AppendAnnexB(frame, au)
+		hint = len(frame)
 		if !c.sendMedia(frame) {
+			putFrame(frame)
 			needKey = true // queue full: skip until the next keyframe
 			dropped++
 			if time.Since(lastDropLog) > time.Minute {
@@ -642,8 +682,10 @@ type conn struct {
 	wmu    sync.Mutex
 }
 
-// mediaQueueBytes bounds the video waiting to be sent (about 4 s at 32 Mbit/s).
-const mediaQueueBytes = 16 << 20
+// mediaQueueBytes bounds the video waiting to be sent (about 1 s at 32 Mbit/s).
+// A small queue keeps viewers close to live: when the link falls behind,
+// frames drop early instead of piling up seconds of latency.
+const mediaQueueBytes = 4 << 20
 
 func (c *conn) close() {
 	c.once.Do(func() {
@@ -733,6 +775,7 @@ func (c *conn) writer() {
 				c.close()
 				return
 			}
+			putFrame(b) // video frames come from framePool
 		}
 	}
 }

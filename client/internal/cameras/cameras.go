@@ -29,17 +29,22 @@ type Manager struct {
 	ffmpeg string
 	probe  string
 
-	mu       sync.Mutex
-	online   map[string]bool
-	checked  map[string]time.Time
-	fails    map[string]int       // consecutive failed reachability checks
-	alive    map[string]time.Time // last proof of life from a running stream
-	snaps    map[string]snap
-	keys     map[string]keyframe // last keyframe of running streams
-	inflight map[string]*call
-	onChange func(id string, online bool)
-	kick     chan struct{}
-	sem      chan struct{}
+	mu        sync.Mutex
+	online    map[string]bool
+	checked   map[string]time.Time
+	fails     map[string]int       // consecutive failed reachability checks
+	alive     map[string]time.Time // last proof of life from a running stream
+	snaps     map[string]snap
+	snapFails map[string]snap     // recent failures, served for snapErrTTL
+	keys      map[string]keyframe // last keyframe of running streams
+	inflight  map[string]*call
+	onChange  func(id string, online bool)
+	kick      chan struct{}
+	sem       chan struct{}
+
+	availMu sync.Mutex // guards the ffmpeg availability cache
+	availOK bool
+	availAt time.Time
 }
 
 type snap struct {
@@ -60,6 +65,12 @@ type keyframe struct {
 // keyframeMaxAge is how old a stream keyframe may be to serve a snapshot.
 const keyframeMaxAge = 10 * time.Second
 
+// snapErrTTL is how long a failed snapshot attempt is remembered. Without it
+// every grid poll of an unreachable camera starts a new ffmpeg run (which can
+// take seconds itself) and the snapshot slots stay busy with dead devices,
+// delaying snapshots of working ones.
+const snapErrTTL = 10 * time.Second
+
 type call struct {
 	done chan struct{}
 	data []byte
@@ -70,23 +81,42 @@ type call struct {
 func New(store *config.Store) *Manager {
 	ff := ffmpegx.Resolve(store.Get().FFmpegPath)
 	return &Manager{
-		store:    store,
-		ffmpeg:   ff,
-		probe:    ffmpegx.Probe(ff),
-		online:   map[string]bool{},
-		checked:  map[string]time.Time{},
-		fails:    map[string]int{},
-		alive:    map[string]time.Time{},
-		snaps:    map[string]snap{},
-		keys:     map[string]keyframe{},
-		inflight: map[string]*call{},
-		kick:     make(chan struct{}, 1),
-		sem:      make(chan struct{}, store.Get().SnapshotConcurrency),
+		store:     store,
+		ffmpeg:    ff,
+		probe:     ffmpegx.Probe(ff),
+		online:    map[string]bool{},
+		checked:   map[string]time.Time{},
+		fails:     map[string]int{},
+		alive:     map[string]time.Time{},
+		snaps:     map[string]snap{},
+		snapFails: map[string]snap{},
+		keys:      map[string]keyframe{},
+		inflight:  map[string]*call{},
+		kick:      make(chan struct{}, 1),
+		sem:       make(chan struct{}, store.Get().SnapshotConcurrency),
 	}
 }
 
 // FFmpeg returns the ffmpeg path.
 func (m *Manager) FFmpeg() string { return m.ffmpeg }
+
+// ffmpegCheckTTL bounds how often the ffmpeg availability is re-checked: the
+// status endpoint asks on every UI poll, and spawning "ffmpeg -version" each
+// time would keep a process running around for nothing.
+const ffmpegCheckTTL = time.Minute
+
+// FFmpegAvailable reports whether the ffmpeg binary can be executed. The
+// result is cached for ffmpegCheckTTL.
+func (m *Manager) FFmpegAvailable() bool {
+	m.availMu.Lock()
+	defer m.availMu.Unlock()
+	if !m.availAt.IsZero() && time.Since(m.availAt) < ffmpegCheckTTL {
+		return m.availOK
+	}
+	m.availOK = ffmpegx.Available(m.ffmpeg)
+	m.availAt = time.Now()
+	return m.availOK
+}
 
 // OnStatusChange registers a callback for camera online changes.
 func (m *Manager) OnStatusChange(f func(id string, online bool)) { m.onChange = f }
@@ -108,7 +138,7 @@ func (m *Manager) Kick() {
 
 // Run checks camera reachability periodically.
 func (m *Manager) Run(ctx context.Context) {
-	if !ffmpegx.Available(m.ffmpeg) {
+	if !m.FFmpegAvailable() {
 		log.Printf("WARNING: ffmpeg not found (%s). Install ffmpeg or set ffmpeg_path in config.yaml", m.ffmpeg)
 	} else {
 		go func() { log.Printf("video pipeline: %s", m.Pipeline().Name) }()
@@ -391,7 +421,9 @@ func ffError(err error, stderr string) error {
 // ---------------------------------------------------------------- snapshots
 
 // Snapshot returns a JPEG of the camera. maxAge allows serving a cached
-// image; concurrent requests for the same stream share one ffmpeg run.
+// image; concurrent requests for the same stream share one ffmpeg run. A
+// recent failure is served from a short-lived error cache instead of starting
+// another ffmpeg run.
 func (m *Manager) Snapshot(ctx context.Context, id, profile string, maxAge time.Duration) ([]byte, error) {
 	cam, ok := m.store.Camera(id)
 	if !ok {
@@ -414,6 +446,10 @@ func (m *Manager) Snapshot(ctx context.Context, id, profile string, maxAge time.
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
+	}
+	if f, ok := m.snapFails[key]; ok && time.Since(f.at) < snapErrTTL {
+		m.mu.Unlock()
+		return nil, f.err
 	}
 	c := &call{done: make(chan struct{})}
 	m.inflight[key] = c
@@ -448,6 +484,9 @@ func (m *Manager) Snapshot(ctx context.Context, id, profile string, maxAge time.
 	delete(m.inflight, key)
 	if c.err == nil {
 		m.snaps[key] = snap{data: c.data, at: time.Now()}
+		delete(m.snapFails, key)
+	} else {
+		m.snapFails[key] = snap{at: time.Now(), err: c.err}
 	}
 	m.mu.Unlock()
 	close(c.done)
@@ -523,14 +562,16 @@ func (m *Manager) Pipeline() ffmpegx.Pipeline {
 
 // grab runs ffmpeg to capture one frame as JPEG, scaled down to maxW
 // (0 = source size). At most snapshot_concurrency grabs run at once. Large
-// (main) H.265 frames are decoded on the GPU when one is available.
+// (main) H.265 frames are decoded on the GPU when one is available. The
+// outer timeout stays close to ffmpeg's own 8 s socket timeout so an
+// unreachable camera releases its snapshot slot quickly.
 func (m *Manager) grab(rtspURL string, maxW int, codec string) ([]byte, error) {
 	if rtspURL == "" {
 		return nil, errors.New("no stream url")
 	}
 	m.sem <- struct{}{}
 	defer func() { <-m.sem }()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin"}
 	if maxW > 0 && codec == protocol.CodecH265 {
@@ -561,6 +602,11 @@ func (m *Manager) Forget(id string) {
 	for k := range m.snaps {
 		if strings.HasPrefix(k, id+"/") {
 			delete(m.snaps, k)
+		}
+	}
+	for k := range m.snapFails {
+		if strings.HasPrefix(k, id+"/") {
+			delete(m.snapFails, k)
 		}
 	}
 	for k := range m.keys {

@@ -221,6 +221,14 @@ func (s *Store) Get() Config {
 	return c
 }
 
+// UI returns the UI settings. Cheaper than Get for callers that only need
+// the UI fields (Get also copies the camera list).
+func (s *Store) UI() UI {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg.UI
+}
+
 // Update applies fn to the config and saves it.
 func (s *Store) Update(fn func(c *Config) error) error {
 	s.mu.Lock()

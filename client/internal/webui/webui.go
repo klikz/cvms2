@@ -4,6 +4,7 @@ package webui
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -28,7 +29,6 @@ import (
 	"cvms/client/internal/onvif"
 	"cvms/client/internal/streamurl"
 	"cvms/client/internal/tunnel"
-	"cvms/shared/ffmpegx"
 	"cvms/shared/loginlimit"
 	"cvms/shared/protocol"
 	"cvms/shared/svc"
@@ -40,6 +40,7 @@ type Server struct {
 	cams    *cameras.Manager
 	tun     *tunnel.Tunnel
 	web     fs.FS
+	etags   map[string]string // path -> ETag of the embedded file
 	version string
 	limiter *loginlimit.Limiter
 
@@ -54,9 +55,33 @@ func New(store *config.Store, cams *cameras.Manager, tun *tunnel.Tunnel, web fs.
 	block := time.Duration(c.UI.LoginBlockMinutes) * time.Minute
 	return &Server{
 		store: store, cams: cams, tun: tun, web: web, version: version,
+		etags:    etagMap(web),
 		limiter:  loginlimit.New(c.UI.LoginMaxAttempts, block, block),
 		sessions: map[string]time.Time{},
 	}
+}
+
+// etagMap computes a content ETag for every embedded file once, at startup:
+// the files are immutable inside the binary, so the ETags only change when
+// the client is updated. A nil FS (tests) simply yields no ETags.
+func etagMap(fsys fs.FS) map[string]string {
+	out := map[string]string{}
+	if fsys == nil {
+		return out
+	}
+	fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		b, err := fs.ReadFile(fsys, p)
+		if err != nil {
+			return nil
+		}
+		sum := sha256.Sum256(b)
+		out[p] = `"` + hex.EncodeToString(sum[:8]) + `"`
+		return nil
+	})
+	return out
 }
 
 // HashPassword hashes a UI password.
@@ -111,6 +136,20 @@ func (s *Server) Handler() http.Handler {
 	static := http.FileServer(http.FS(s.web))
 	r.Get("/*", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-cache")
+		p := strings.TrimPrefix(r.URL.Path, "/")
+		if p == "" {
+			p = "index.html"
+		}
+		// the embedded files never change inside a running binary: with the
+		// ETag every reload after the first becomes a cheap 304 instead of
+		// re-downloading the whole UI
+		if tag, ok := s.etags[p]; ok {
+			w.Header().Set("ETag", tag)
+			if inm := r.Header.Get("If-None-Match"); inm == tag || inm == "*" {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+		}
 		static.ServeHTTP(w, r)
 	})
 	return r
@@ -159,7 +198,7 @@ func (s *Server) auth(allowMustChange bool) func(http.Handler) http.Handler {
 				apiError(w, http.StatusUnauthorized, "unauthorized", "not logged in")
 				return
 			}
-			idle := time.Duration(s.store.Get().UI.SessionIdleMinutes) * time.Minute
+			idle := time.Duration(s.store.UI().SessionIdleMinutes) * time.Minute
 			s.mu.Lock()
 			last, ok := s.sessions[c.Value]
 			if ok && time.Since(last) > idle {
@@ -174,7 +213,7 @@ func (s *Server) auth(allowMustChange bool) func(http.Handler) http.Handler {
 				apiError(w, http.StatusUnauthorized, "session_expired", "session expired")
 				return
 			}
-			if !allowMustChange && s.store.Get().UI.MustChange {
+			if !allowMustChange && s.store.UI().MustChange {
 				apiError(w, http.StatusForbidden, "must_change", "password change required")
 				return
 			}
@@ -195,7 +234,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusTooManyRequests, "login_blocked", fmt.Sprintf("too many attempts, try again in %d min", n), map[string]any{"n": n})
 		return
 	}
-	ui := s.store.Get().UI
+	ui := s.store.UI()
 	if !strings.EqualFold(req.Username, ui.Username) || bcrypt.CompareHashAndPassword([]byte(ui.PasswordHash), []byte(req.Password)) != nil {
 		if s.limiter.Fail(key) {
 			log.Printf("login blocked for %s", key)
@@ -235,7 +274,7 @@ func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, "bad_request", "invalid request")
 		return
 	}
-	ui := s.store.Get().UI
+	ui := s.store.UI()
 	if bcrypt.CompareHashAndPassword([]byte(ui.PasswordHash), []byte(req.Old)) != nil {
 		apiError(w, http.StatusBadRequest, "wrong_password", "current password is wrong")
 		return
@@ -286,7 +325,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"server":            s.tun.Status(),
 		"cameras":           len(cfg.Cameras),
 		"cameras_online":    online,
-		"ffmpeg":            ffmpegx.Available(s.cams.FFmpeg()),
+		"ffmpeg":            s.cams.FFmpegAvailable(),
 		"ffmpeg_path":       s.cams.FFmpeg(),
 		"config_path":       s.store.Path(),
 		"snapshot_interval": cfg.SnapshotInterval,
@@ -344,7 +383,7 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 			apiError(w, http.StatusBadRequest, "bad_listen", "invalid listen address (host:port)")
 			return
 		}
-		if d.UIListen != s.store.Get().UI.Listen {
+		if d.UIListen != s.store.UI().Listen {
 			ln, err := net.Listen("tcp", d.UIListen)
 			if err != nil {
 				apiError(w, http.StatusConflict, "port_busy", "port is already in use: "+d.UIListen)
@@ -389,7 +428,10 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 			}
 			c.H264Encoder = d.H264Encoder
 		}
-		c.FFmpegPath = strings.TrimSpace(d.FFmpegPath)
+		if p := strings.TrimSpace(d.FFmpegPath); p != c.FFmpegPath {
+			c.FFmpegPath = p
+			restart = true // the running client keeps the binary it started with
+		}
 		if d.ForceH264Max >= 0 && d.ForceH264Max <= 1000 {
 			videoChanged = c.ForceH264Max != d.ForceH264Max
 			c.ForceH264Max = d.ForceH264Max

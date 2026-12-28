@@ -186,12 +186,19 @@ type BinFrame struct {
 
 // EncodeBin builds a binary frame.
 func EncodeBin(typ byte, id uint32, ts int64, payload []byte) []byte {
-	b := make([]byte, BinHeaderSize+len(payload))
-	b[0] = typ
-	binary.BigEndian.PutUint32(b[1:5], id)
-	binary.BigEndian.PutUint64(b[5:13], uint64(ts))
-	copy(b[BinHeaderSize:], payload)
-	return b
+	b := make([]byte, 0, BinHeaderSize+len(payload))
+	b = AppendBinHeader(b, typ, id, ts)
+	return append(b, payload...)
+}
+
+// AppendBinHeader appends the binary frame header to dst and returns the
+// extended slice. The payload is appended by the caller, so a frame can be
+// built in a single buffer instead of header + copy.
+func AppendBinHeader(dst []byte, typ byte, id uint32, ts int64) []byte {
+	dst = append(dst, typ)
+	dst = binary.BigEndian.AppendUint32(dst, id)
+	dst = binary.BigEndian.AppendUint64(dst, uint64(ts))
+	return dst
 }
 
 // DecodeBin parses a binary frame. Payload aliases b.
