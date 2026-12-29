@@ -72,13 +72,14 @@ Goal: fix the correctness and lifecycle issues found in the client/server audit,
 - [x] Run race-enabled tests for hub, rtspout, cameras, tunnel, media and ffmpegx.
 - [x] Run `go vet ./...` in all three modules.
 - [x] Add real WebSocket reconnect and control-worker integration coverage.
-- [ ] Complete the fake RTSP/FFmpeg matrix for malformed input, transcoder failure, disconnect and shutdown.
+- [x] Complete the fake RTSP/FFmpeg matrix for H.264/H.265, malformed input, start failure and cancellation; WebSocket reconnect and shutdown are covered by integration/lifecycle tests.
 - [x] Run a hub load smoke test (20 unique streams, 40 viewers) with queue, drop and memory observations.
-- [ ] Run a full network load test with unique streams, viewers and transcoders.
+- [x] Run full network and transcoder load tests (6 WebSocket clients/6 streams/12 viewers plus 8 transcoder streams/16 viewers).
 - [x] Validate CPU H.264/H.265 synthetic pipelines.
-- [ ] Validate CUDA, VAAPI, QSV and D3D11VA plus live WebRTC/MSE/RTSP where hardware is available (CUDA was blocked by GPU memory; VAAPI returned a driver error).
+- [ ] Validate CUDA, VAAPI, QSV and D3D11VA plus live WebRTC/MSE/RTSP where hardware is available (CUDA remains blocked by GPU memory; VAAPI returned a driver error).
 - [x] Prepare a staged deployment runbook with backup, monitoring and rollback instructions.
-- [ ] Perform the staged deployment.
+- [x] Perform an isolated local staged canary with alternate ports and temporary data directories.
+- [ ] Perform the production staged deployment.
 - [x] Create small, reviewable commits.
 
 ## Progress log
@@ -92,6 +93,8 @@ Goal: fix the correctness and lifecycle issues found in the client/server audit,
 - Final verification: full `go test -count=1 ./...`, full `go test -race ./...` and `go vet ./...` passed in client, server and shared modules; localization JSON validation and `git diff --check` also passed.
 - Additional implementation round completed: shared snapshot reference counting, WebRTC split-parameter regression test, DB `RETURNING` upserts and batched camera status updates, reconnect/goroutine/process metrics, real WebSocket reconnect integration and a 20-stream/40-viewer load smoke test.
 - Hardware validation: CPU H.264 and H.265 synthetic pipelines passed. CUDA failed because the GPU was nearly full (22986 MiB used by another process out of 24564 MiB); VAAPI failed with a driver error. QSV/D3D11VA and live-camera validation remain unavailable or unverified.
-- Deployment runbook saved at `docs/deployment-runbook.md`; no staged deployment has been performed.
-- Small commits created for shared, server, client and documentation.
-- Remaining: full fake RTSP/FFmpeg matrix, full network load test, CUDA/VAAPI/live-output validation and staged deployment.
+- Deployment runbook saved at `docs/deployment-runbook.md`. An isolated local canary passed HTTP checks and clean SIGTERM shutdown; production deployment has not been performed.
+- Second implementation round: fake RTSP H.264/H.265, malformed-input and FFmpeg-start-failure integration tests; real WebSocket network load (6 clients/6 streams/12 viewers) and transcoder load (8 streams/16 viewers) passed with race detection. FFmpeg process accounting now decreases after `cmd.Wait`, and full client/server/shared tests, race tests and vet pass.
+- Hardware recheck: CUDA remains blocked by another process using 23952/24564 MiB; VAAPI remains unavailable and live WebRTC/MSE/RTSP output is not validated.
+- Small commits are used for each implementation round.
+- Remaining: CUDA/VAAPI/live-output validation and production staged deployment.
