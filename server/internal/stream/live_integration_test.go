@@ -20,11 +20,15 @@ import (
 	"cvms/shared/protocol"
 )
 
-func writeLiveHello(t *testing.T, ws *websocket.Conn) {
+func writeLiveHello(t *testing.T, ws *websocket.Conn, uids ...string) {
 	t.Helper()
+	uid := "live-mse-client"
+	if len(uids) > 0 {
+		uid = uids[0]
+	}
 	msg, err := protocol.Encode(protocol.TypeHello, protocol.Hello{
 		ProtocolVersion: protocol.ProtocolVersion,
-		ClientUID:       "live-mse-client",
+		ClientUID:       uid,
 		Token:           "token",
 	})
 	if err != nil {
