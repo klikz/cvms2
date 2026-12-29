@@ -1,6 +1,6 @@
 # CVMS staged deployment runbook
 
-This runbook is a preparation document. No production deployment has been performed by the implementation session.
+This runbook covers staged deployment. A user-mode/user-systemd staged instance has been verified; system-wide deployment remains pending administrator authentication.
 
 ## 1. Prepare and back up
 
@@ -57,6 +57,27 @@ On clients, watch tunnel status for streams, transcodes, FFmpeg processes, and g
 3. Restart the previous service and verify login, client approval, and one live camera per output protocol.
 4. Preserve logs from the failed deployment for diagnosis; do not delete them during rollback.
 
-## 6. Completion criteria
+## 6. User systemd deployment
+
+The verified staged instance uses these user unit files:
+
+- `/home/ai-pc/.config/systemd/user/cvms-server.service`
+- `/home/ai-pc/.config/systemd/user/cvms-client.service`
+
+Manage them without root privileges:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now cvms-server.service
+systemctl --user enable --now cvms-client.service
+systemctl --user status cvms-server.service cvms-client.service
+```
+
+For rollback, stop the client first and then the server, restore the backed-up
+configuration/database if needed, and restart the previous binaries. User
+services persist for the user manager; system-wide boot services still require
+administrator authentication.
+
+## 7. Completion criteria
 
 Deployment is complete only after a staged canary client and server have passed live-video checks, the metrics remain bounded, and rollback has been tested or explicitly accepted as not tested.
