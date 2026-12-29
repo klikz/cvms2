@@ -34,9 +34,10 @@ type Viewer struct {
 	Camera  *db.Camera
 	Profile string
 	// Codec is what this viewer receives: h264 or h265.
-	Codec  string
-	h265OK bool // the browser can decode H.265
-	queued atomic.Int64
+	Codec   string
+	h265OK  bool // the browser can decode H.265
+	queued  atomic.Int64
+	dropped atomic.Int64
 }
 
 // viewerQueueBytes caps the video buffered per viewer: a stalled browser
@@ -70,6 +71,7 @@ func (v *Viewer) close() { v.once.Do(func() { close(v.done) }) }
 func (v *Viewer) push(f Frame) {
 	if v.needKey {
 		if !f.Key {
+			v.dropped.Add(1)
 			return
 		}
 		v.needKey = false
@@ -77,6 +79,7 @@ func (v *Viewer) push(f Frame) {
 	n := auBytes(f.AU)
 	if v.queued.Add(n) > viewerQueueBytes {
 		v.queued.Add(-n)
+		v.dropped.Add(1)
 		v.needKey = true // too much buffered: drop until next keyframe
 		return
 	}
@@ -84,6 +87,7 @@ func (v *Viewer) push(f Frame) {
 	case v.ch <- f:
 	default:
 		v.queued.Add(-n)
+		v.dropped.Add(1)
 		v.needKey = true // channel buffer full: drop until next keyframe
 	}
 }
@@ -99,6 +103,7 @@ type streamKey struct {
 // run is one upstream session (stream_start .. stop).
 type run struct {
 	id         uint32
+	owner      *conn  // connection that started this upstream
 	codec      string // codec pushed by the client
 	transcoded bool   // the client transcoded
 	limited    bool   // the client could not transcode and pushes H.265
@@ -126,6 +131,7 @@ type stream struct {
 	lastAttempt time.Time
 	lastErr     string
 	fails       int // consecutive failed runs; drives the retry backoff
+	starts      atomic.Int64
 	idleTimer   *time.Timer
 }
 
@@ -281,7 +287,8 @@ func (h *Hub) startLocked(s *stream) {
 	if c == nil || c.status != protocol.StatusApproved {
 		return
 	}
-	r := &run{id: h.newIDLocked()}
+	r := &run{id: h.newIDLocked(), owner: c}
+	s.starts.Add(1)
 	r.out264.Codec = protocol.CodecH264
 	r.out265.Codec = protocol.CodecH265
 	r.inParams.Codec = protocol.CodecH265
@@ -377,15 +384,19 @@ func (h *Hub) startTranscoder(s *stream, r *run) {
 		dead := tc
 		tcMu.Unlock()
 		h.transcoderExited(s, r, dead, msg)
-	})
+	}, &h.ffmpegProcesses)
 	tcMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r.tcStarting = false
 	if err != nil {
+		h.transcoderStartFailures.Add(1)
 		log.Printf("transcoder start: %v", err)
 		s.lastErr = "transcoder: " + err.Error()
 		r.tcRetryAt = time.Now().Add(transcoderRetry)
+		if s.run == r && s.needTranscodeLocked(r) {
+			h.ensureTranscoderLocked(s)
+		}
 		return
 	}
 	if s.run != r || !s.needTranscodeLocked(r) {
@@ -434,14 +445,17 @@ func (h *Hub) restartTranscoderLocked(s *stream) {
 
 func (h *Hub) lookup(c *conn, id uint32) (*stream, *run) {
 	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.conns[c.clientID] != c {
+		return nil, nil
+	}
 	s := h.byID[id]
-	h.mu.Unlock()
 	if s == nil || s.clientID != c.clientID {
 		return nil, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.run == nil || s.run.id != id {
+	if s.run == nil || s.run.id != id || s.run.owner != c {
 		return nil, nil
 	}
 	return s, s.run
@@ -455,7 +469,7 @@ func (h *Hub) onStreamInfo(c *conn, m protocol.StreamInfoMsg) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.run != r {
+	if s.run != r || r.owner != c {
 		return
 	}
 	r.codec = m.Codec
@@ -474,20 +488,27 @@ func (h *Hub) onStreamInfo(c *conn, m protocol.StreamInfoMsg) {
 }
 
 func (h *Hub) onStreamError(c *conn, m protocol.StreamError) {
-	s, _ := h.lookup(c, m.StreamID)
+	s, r := h.lookup(c, m.StreamID)
 	if s == nil {
 		return
 	}
 	// ffmpeg errors quote the camera URL, password included.
 	m.Error = redact.URLs(m.Error)
-	log.Printf("stream cam=%d %s error: %s", s.key.cam, s.key.profile, m.Error)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.conns[c.clientID] != c {
+		return
+	}
 	s.mu.Lock()
+	if s.run != r || r.owner != c {
+		s.mu.Unlock()
+		return
+	}
 	s.lastErr = m.Error
 	s.fails++ // drives the watchdog's retry backoff
 	s.mu.Unlock()
-	h.mu.Lock()
+	log.Printf("stream cam=%d %s error: %s", s.key.cam, s.key.profile, m.Error)
 	h.stopLocked(s, false)
-	h.mu.Unlock()
 }
 
 // onVideo handles an access unit pushed by a client.
@@ -497,6 +518,10 @@ func (h *Hub) onVideo(c *conn, f protocol.BinFrame) {
 		return
 	}
 	s.mu.Lock()
+	if s.run != r || r.owner != c {
+		s.mu.Unlock()
+		return
+	}
 	codec, tc := r.codec, r.tc
 	s.mu.Unlock()
 

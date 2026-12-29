@@ -285,6 +285,10 @@ func (s *Server) handleWebRTC(w http.ResponseWriter, r *http.Request) {
 	if cam == nil {
 		return
 	}
+	if !s.hub.IsOnline(cam.ClientID) {
+		apiError(w, http.StatusServiceUnavailable, "client_offline", "client offline")
+		return
+	}
 	var req struct {
 		SDP string `json:"sdp"`
 	}
@@ -324,6 +328,10 @@ func (s *Server) handleMSE(w http.ResponseWriter, r *http.Request) {
 	if cam == nil {
 		return
 	}
+	if !s.hub.IsOnline(cam.ClientID) {
+		apiError(w, http.StatusServiceUnavailable, "client_offline", "client offline")
+		return
+	}
 	profile := profileParam(r)
 	v, err := s.hub.Subscribe(cam, profile, r.URL.Query().Get("codec") == "h265")
 	if err != nil {
@@ -348,6 +356,14 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer ws.Close()
+	s.eventsMu.Lock()
+	s.events[ws] = struct{}{}
+	s.eventsMu.Unlock()
+	defer func() {
+		s.eventsMu.Lock()
+		delete(s.events, ws)
+		s.eventsMu.Unlock()
+	}()
 	// browsers send nothing but control frames here; cap data messages so a
 	// confused client cannot make the read loop allocate without bound
 	ws.SetReadLimit(64 << 10)
@@ -367,6 +383,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-closed:
+			return
+		case <-s.done:
 			return
 		case b, ok := <-ch:
 			if !ok {

@@ -568,16 +568,14 @@ func (d *DB) SyncCameras(clientID int64, list []protocol.CameraInfo) (map[string
 	for _, c := range list {
 		mj, _ := json.Marshal(c.Main)
 		sj, _ := json.Marshal(c.Sub)
-		_, err := tx.Exec(`INSERT INTO cameras(client_id, cam_uid, name, host, model, online, present, main_json, sub_json)
+		var id int64
+		err := tx.QueryRow(`INSERT INTO cameras(client_id, cam_uid, name, host, model, online, present, main_json, sub_json)
 			VALUES(?,?,?,?,?,?,1,?,?)
 			ON CONFLICT(client_id, cam_uid) DO UPDATE SET name=excluded.name, host=excluded.host, model=excluded.model,
-			online=excluded.online, present=1, main_json=excluded.main_json, sub_json=excluded.sub_json`,
-			clientID, c.ID, c.Name, c.Host, c.Model, boolInt(c.Online), string(mj), string(sj))
+			online=excluded.online, present=1, main_json=excluded.main_json, sub_json=excluded.sub_json
+			RETURNING id`,
+			clientID, c.ID, c.Name, c.Host, c.Model, boolInt(c.Online), string(mj), string(sj)).Scan(&id)
 		if err != nil {
-			return nil, err
-		}
-		var id int64
-		if err := tx.QueryRow(`SELECT id FROM cameras WHERE client_id=? AND cam_uid=?`, clientID, c.ID).Scan(&id); err != nil {
 			return nil, err
 		}
 		ids[c.ID] = id
@@ -593,6 +591,43 @@ func (d *DB) SetCameraOnline(clientID int64, camUID string, online bool) (int64,
 		return 0, nil
 	}
 	return id, err
+}
+
+// SetCameraOnlineBatch updates several camera states in one SQL statement and
+// returns the camera UID to ID mapping for event publishers.
+func (d *DB) SetCameraOnlineBatch(clientID int64, statuses map[string]bool) (map[string]int64, error) {
+	ids := map[string]int64{}
+	if len(statuses) == 0 {
+		return ids, nil
+	}
+	setClause := strings.TrimSpace(strings.Repeat("WHEN ? THEN ? ", len(statuses)))
+	uids := make([]string, 0, len(statuses))
+	args := make([]any, 0, len(statuses)*2+1+len(statuses))
+	for uid, online := range statuses {
+		uids = append(uids, uid)
+		args = append(args, uid, boolInt(online))
+	}
+	args = append(args, clientID)
+	placeholders := strings.TrimSuffix(strings.Repeat("?, ", len(uids)), ", ")
+	for _, uid := range uids {
+		args = append(args, uid)
+	}
+	query := `UPDATE cameras SET online=CASE cam_uid ` + setClause + ` END
+		WHERE client_id=? AND cam_uid IN (` + placeholders + `) RETURNING cam_uid,id`
+	rows, err := d.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var uid string
+		var id int64
+		if err := rows.Scan(&uid, &id); err != nil {
+			return nil, err
+		}
+		ids[uid] = id
+	}
+	return ids, rows.Err()
 }
 
 // SetClientCamerasOffline marks every camera of a client offline.

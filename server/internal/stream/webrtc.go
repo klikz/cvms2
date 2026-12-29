@@ -220,38 +220,24 @@ func (w *WebRTC) Answer(offer string, h *hub.Hub, v *hub.Viewer, onEnd func()) (
 					}
 				}
 				last = f.TS
-				// WriteSample packetizes synchronously and keeps nothing
-				// after it returns, so the pooled buffer is free right away.
-				buf := getFrameBuf(hint)
-				buf = media.AppendAnnexB(buf, f.AU)
+				// Pion's H.264 payloader can retain SPS/PPS slices between
+				// WriteSample calls. Each sample therefore owns its buffer;
+				// never recycle it after WriteSample returns.
+				buf := newWebRTCSampleBuffer(hint, f.AU)
 				hint = len(buf)
 				if err := track.WriteSample(pmedia.Sample{Data: buf, Duration: d}); err != nil {
-					putFrameBuf(buf)
 					log.Printf("webrtc write: %v", err)
 					return
 				}
-				putFrameBuf(buf)
 			}
 		}
 	}()
 	return ld.SDP, nil
 }
 
-// frameBufs recycles the buffers access units are serialized into: at 25-30
-// fps per viewer the JoinAnnexB allocation would otherwise be the main GC
-// load of the WebRTC path.
-var frameBufs = sync.Pool{New: func() any { return make([]byte, 0, 64*1024) }}
-
-func getFrameBuf(hint int) []byte {
-	b := frameBufs.Get().([]byte)
-	if cap(b) < hint {
-		b = make([]byte, 0, max(hint, 64*1024))
-	}
-	return b[:0]
-}
-
-func putFrameBuf(b []byte) {
-	if cap(b) <= 8<<20 {
-		frameBufs.Put(b)
-	}
+// newWebRTCSampleBuffer allocates an independent Annex-B sample buffer.
+// Pion may retain parameter-set slices after WriteSample returns.
+func newWebRTCSampleBuffer(hint int, au media.AU) []byte {
+	buf := make([]byte, 0, max(hint, 64*1024))
+	return media.AppendAnnexB(buf, au)
 }

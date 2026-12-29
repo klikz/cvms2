@@ -153,22 +153,23 @@ func (s *Server) Disconnect(camID int64) {
 
 func (s *Server) closeMounts(match func(mountKey) bool) {
 	s.mu.Lock()
-	var list []*mount
 	for k, m := range s.mounts {
 		if match(k) {
-			list = append(list, m)
+			s.closeMountLocked(m)
 		}
 	}
 	s.mu.Unlock()
-	for _, m := range list {
-		s.closeMount(m)
-	}
 }
 
 func (s *Server) closeMount(m *mount) {
 	s.mu.Lock()
+	s.closeMountLocked(m)
+	s.mu.Unlock()
+}
+
+// closeMountLocked closes a mount while holding Server.mu.
+func (s *Server) closeMountLocked(m *mount) {
 	if m.closed {
-		s.mu.Unlock()
 		return
 	}
 	m.closed = true
@@ -179,37 +180,33 @@ func (s *Server) closeMount(m *mount) {
 		delete(s.held[h], m)
 	}
 	close(m.stop)
-	s.mu.Unlock()
 }
 
 // hold keeps the mount alive on behalf of a connection or session.
-func (s *Server) hold(m *mount, who any) {
+func (s *Server) hold(m *mount, who any) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if m.closed {
-		return
+		return false
 	}
 	m.holders[who] = struct{}{}
 	if s.held[who] == nil {
 		s.held[who] = map[*mount]struct{}{}
 	}
 	s.held[who][m] = struct{}{}
+	return true
 }
 
 func (s *Server) release(who any) {
 	s.mu.Lock()
-	var idle []*mount
 	for m := range s.held[who] {
 		delete(m.holders, who)
 		if len(m.holders) == 0 {
-			idle = append(idle, m)
+			s.closeMountLocked(m)
 		}
 	}
 	delete(s.held, who)
 	s.mu.Unlock()
-	for _, m := range idle {
-		s.closeMount(m)
-	}
 }
 
 var pathRe = regexp.MustCompile(`^/cam/([0-9]{1,18})/(main|sub)/?$`)
@@ -267,20 +264,33 @@ func (s *Server) lookup(id int64) (*db.Camera, *db.CameraRTSP) {
 // open returns the mount of key, starting it if needed, and waits until it
 // has a picture. who holds it afterwards.
 func (s *Server) open(key mountKey, cam *db.Camera, who any) (*mount, error) {
-	s.mu.Lock()
-	m := s.mounts[key]
-	if m == nil {
-		m = &mount{key: key, ready: make(chan struct{}), stop: make(chan struct{}), holders: map[any]struct{}{}}
-		s.mounts[key] = m
-		go s.pump(m, cam)
+	for {
+		s.mu.Lock()
+		m := s.mounts[key]
+		if m == nil {
+			m = &mount{key: key, ready: make(chan struct{}), stop: make(chan struct{}), holders: map[any]struct{}{}}
+			s.mounts[key] = m
+			go s.pump(m, cam)
+		}
+		s.mu.Unlock()
+		if !s.hold(m, who) {
+			// The mount was closed between lookup and hold; retry with a new one.
+			continue
+		}
+		<-m.ready
+		s.mu.Lock()
+		closed := m.closed
+		s.mu.Unlock()
+		if closed {
+			s.release(who)
+			continue
+		}
+		if m.err != nil {
+			s.release(who)
+			return nil, m.err
+		}
+		return m, nil
 	}
-	s.mu.Unlock()
-	s.hold(m, who)
-	<-m.ready
-	if m.err != nil {
-		return nil, m.err
-	}
-	return m, nil
 }
 
 type encoder interface {

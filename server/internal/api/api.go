@@ -19,6 +19,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/gorilla/websocket"
 
 	"cvms/server/internal/config"
 	"cvms/server/internal/db"
@@ -41,8 +42,14 @@ type Server struct {
 	accCache *accessCache
 	version  string
 	auditCh  chan *db.AuditEntry
+	auditWG  sync.WaitGroup
 	spec     svc.Spec
 	rtsp     RTSPOutput // nil when RTSP output is not running
+
+	eventsMu  sync.Mutex
+	events    map[*websocket.Conn]struct{}
+	done      chan struct{}
+	closeOnce sync.Once
 }
 
 // New creates the API server.
@@ -58,9 +65,31 @@ func New(cfg *config.Config, d *db.DB, h *hub.Hub, rtc *stream.WebRTC, web fs.FS
 		version:  version,
 		limiter:  loginlimit.New(cfg.LoginMaxAttempts, time.Duration(cfg.LoginBlockMinutes)*time.Minute, time.Duration(cfg.LoginBlockMinutes)*time.Minute),
 		auditCh:  make(chan *db.AuditEntry, 4096),
+		events:   make(map[*websocket.Conn]struct{}),
+		done:     make(chan struct{}),
 	}
-	go s.auditWriter()
+	s.auditWG.Add(1)
+	go func() {
+		defer s.auditWG.Done()
+		s.auditWriter()
+	}()
 	return s
+}
+
+// Close stops event sockets and waits for the audit writer to flush and exit.
+func (s *Server) Close() {
+	s.closeOnce.Do(func() {
+		if s.done != nil {
+			close(s.done)
+		}
+		s.eventsMu.Lock()
+		for ws := range s.events {
+			_ = ws.Close()
+		}
+		s.events = make(map[*websocket.Conn]struct{})
+		s.eventsMu.Unlock()
+		s.auditWG.Wait()
+	})
 }
 
 // etagMap computes a content ETag for every embedded file once, at startup:
@@ -261,7 +290,13 @@ func (s *Server) audit(u *db.User, ip, action, target, details string) {
 		e.UserID, e.Username = u.ID, u.Username
 	}
 	select {
+	case <-s.done:
+		return
+	default:
+	}
+	select {
 	case s.auditCh <- e:
+	case <-s.done:
 	default:
 		log.Printf("audit queue full, dropping %s %s", action, target)
 	}
@@ -294,6 +329,19 @@ func (s *Server) auditWriter() {
 			batch = append(batch, e)
 			if len(batch) >= auditBatchMax {
 				flush()
+			}
+		case <-s.done:
+			for {
+				select {
+				case e := <-s.auditCh:
+					batch = append(batch, e)
+					if len(batch) >= auditBatchMax {
+						flush()
+					}
+				default:
+					flush()
+					return
+				}
 			}
 		case <-tick.C:
 			flush()

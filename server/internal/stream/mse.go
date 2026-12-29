@@ -1,9 +1,11 @@
 package stream
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
@@ -15,6 +17,8 @@ import (
 
 	"cvms/server/internal/hub"
 )
+
+const mseFrameTimeout = 20 * time.Second
 
 var mseUpgrader = websocket.Upgrader{
 	ReadBufferSize:  1024,
@@ -54,6 +58,32 @@ func sameOrigin(r *http.Request) bool {
 		return true
 	}
 	return o == "http://"+r.Host || o == "https://"+r.Host
+}
+
+var avccBuffers = sync.Pool{New: func() any { return make([]byte, 0, 64*1024) }}
+
+func marshalAVCC(au [][]byte) []byte {
+	n := 0
+	for _, nal := range au {
+		n += 4 + len(nal)
+	}
+	b := avccBuffers.Get().([]byte)
+	if cap(b) < n {
+		b = make([]byte, 0, max(n, 64*1024))
+	} else {
+		b = b[:0]
+	}
+	for _, nal := range au {
+		b = binary.BigEndian.AppendUint32(b, uint32(len(nal)))
+		b = append(b, nal...)
+	}
+	return b
+}
+
+func putAVCCBuffer(b []byte) {
+	if cap(b) <= 8<<20 {
+		avccBuffers.Put(b)
+	}
 }
 
 // ServeMSE upgrades to WebSocket and streams fragmented MP4: first a JSON
@@ -101,10 +131,8 @@ func ServeMSE(w http.ResponseWriter, r *http.Request, h *hub.Hub, v *hub.Viewer,
 		return ws.WriteMessage(t, b)
 	}
 	emit := func(f *hub.Frame, dur uint32) error {
-		avcc, err := h264.AVCC(f.AU).Marshal()
-		if err != nil {
-			return nil
-		}
+		avcc := marshalAVCC(f.AU)
+		defer putAVCCBuffer(avcc)
 		seq++
 		part := fmp4.Part{
 			SequenceNumber: seq,
@@ -121,6 +149,8 @@ func ServeMSE(w http.ResponseWriter, r *http.Request, h *hub.Hub, v *hub.Viewer,
 		}
 		return write(websocket.BinaryMessage, buf.Bytes())
 	}
+	frameTimer := time.NewTimer(mseFrameTimeout)
+	defer frameTimer.Stop()
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
 	for {
@@ -129,12 +159,21 @@ func ServeMSE(w http.ResponseWriter, r *http.Request, h *hub.Hub, v *hub.Viewer,
 			return
 		case <-v.Done():
 			return
+		case <-frameTimer.C:
+			return
 		case <-ping.C:
 			_ = ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if err := ws.WriteMessage(websocket.PingMessage, nil); err != nil {
 				return
 			}
 		case fr := <-v.Frames():
+			if !frameTimer.Stop() {
+				select {
+				case <-frameTimer.C:
+				default:
+				}
+			}
+			frameTimer.Reset(mseFrameTimeout)
 			v.Release(fr)
 			f := fr
 			if !inited {

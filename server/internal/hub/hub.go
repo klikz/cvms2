@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -38,6 +40,11 @@ type snapCall struct {
 	err  error
 }
 
+type snapRequest struct {
+	ch    chan snapResult
+	owner *conn
+}
+
 type snapEntry struct {
 	data []byte
 	at   time.Time
@@ -54,16 +61,23 @@ type Hub struct {
 	Events *Events
 	ffmpeg string
 
-	pipeMu   sync.Mutex
-	pipe     ffmpegx.Pipeline
-	pipeDone bool
+	pipeMu    sync.Mutex
+	pipe      ffmpegx.Pipeline
+	pipeDone  bool
+	closeOnce sync.Once
+
+	reconnects              atomic.Int64
+	transcoderStartFailures atomic.Int64
+	ffmpegProcesses         atomic.Int64
+	reconnectDuration       atomic.Int64
+	disconnectedAt          time.Time // guarded by hub.mu
 
 	mu           sync.Mutex
 	conns        map[int64]*conn
 	streams      map[streamKey]*stream
 	byID         map[uint32]*stream
 	nextID       uint32
-	snaps        map[uint32]chan snapResult
+	snaps        map[uint32]*snapRequest
 	snapInflight map[string]*snapCall
 	snapCache    map[string]snapEntry
 }
@@ -78,7 +92,7 @@ func New(d *db.DB, cfg *config.Config) *Hub {
 		conns:        map[int64]*conn{},
 		streams:      map[streamKey]*stream{},
 		byID:         map[uint32]*stream{},
-		snaps:        map[uint32]chan snapResult{},
+		snaps:        map[uint32]*snapRequest{},
 		snapInflight: map[string]*snapCall{},
 		snapCache:    map[string]snapEntry{},
 	}
@@ -99,6 +113,36 @@ func (h *Hub) Pipeline() ffmpegx.Pipeline {
 	return ffmpegx.PickPipeline(h.ffmpeg, h.cfg.HWAccel, h.cfg.H264Encoder, h.cfg.GPUDevice)
 }
 
+// Close stops client connections, upstreams, viewers and idle timers.
+// It is safe to call more than once.
+func (h *Hub) Close() {
+	h.closeOnce.Do(func() {
+		var conns []*conn
+		h.mu.Lock()
+		for _, c := range h.conns {
+			conns = append(conns, c)
+			c.close()
+		}
+		for k, s := range h.streams {
+			h.stopLocked(s, false)
+			s.mu.Lock()
+			for v := range s.viewers {
+				v.close()
+			}
+			if s.idleTimer != nil {
+				s.idleTimer.Stop()
+				s.idleTimer = nil
+			}
+			s.mu.Unlock()
+			delete(h.streams, k)
+		}
+		h.mu.Unlock()
+		for _, c := range conns {
+			c.controlWG.Wait()
+		}
+	})
+}
+
 // Run runs background maintenance until ctx is done.
 func (h *Hub) Run(ctx context.Context) {
 	if ffmpegx.Available(h.ffmpeg) {
@@ -113,14 +157,7 @@ func (h *Hub) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			h.mu.Lock()
-			for _, c := range h.conns {
-				c.close()
-			}
-			for _, s := range h.streams {
-				h.stopLocked(s, false)
-			}
-			h.mu.Unlock()
+			h.Close()
 			return
 		case <-t.C:
 			h.watchdog()
@@ -183,7 +220,15 @@ func (h *Hub) watchdog() {
 func (h *Hub) Stats() map[string]int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	st := map[string]int{"streams": 0, "viewers": 0, "transcodes": 0, "clients_connected": len(h.conns)}
+	st := map[string]int{
+		"streams": 0, "viewers": 0, "transcodes": 0, "clients_connected": len(h.conns),
+		"dropped_frames": 0, "queued_bytes": 0, "stream_restarts": 0,
+		"client_reconnects":         int(h.reconnects.Load()),
+		"transcoder_start_failures": int(h.transcoderStartFailures.Load()),
+		"goroutines":                runtime.NumGoroutine(),
+		"ffmpeg_processes":          int(h.ffmpegProcesses.Load()),
+		"last_reconnect_ms":         int(h.reconnectDuration.Load() / int64(time.Millisecond)),
+	}
 	for _, s := range h.streams {
 		s.mu.Lock()
 		if s.run != nil {
@@ -192,7 +237,14 @@ func (h *Hub) Stats() map[string]int {
 				st["transcodes"]++
 			}
 		}
+		if starts := s.starts.Load(); starts > 1 {
+			st["stream_restarts"] += int(starts - 1)
+		}
 		st["viewers"] += len(s.viewers)
+		for v := range s.viewers {
+			st["dropped_frames"] += int(v.dropped.Load())
+			st["queued_bytes"] += int(v.queued.Load())
+		}
 		s.mu.Unlock()
 	}
 	return st
@@ -334,7 +386,7 @@ func (h *Hub) startSnapshotLocked(cam *db.Camera, profile, key string) *snapCall
 	}
 	id := h.newIDLocked()
 	ch := make(chan snapResult, 1)
-	h.snaps[id] = ch
+	h.snaps[id] = &snapRequest{ch: ch, owner: c}
 	call := &snapCall{done: make(chan struct{})}
 	h.snapInflight[key] = call
 	c.sendJSON(protocol.TypeSnapshotReq, protocol.SnapshotReq{ReqID: id, CameraID: cam.CamUID, Profile: profile})
@@ -343,6 +395,8 @@ func (h *Hub) startSnapshotLocked(cam *db.Camera, profile, key string) *snapCall
 		timer := time.NewTimer(snapshotTimeout)
 		select {
 		case res = <-ch:
+		case <-c.done:
+			res.err = ErrClientOffline
 		case <-timer.C:
 			res.err = ErrTimeout
 		}
@@ -364,18 +418,18 @@ func (h *Hub) startSnapshotLocked(cam *db.Camera, profile, key string) *snapCall
 	return call
 }
 
-func (h *Hub) resolveSnapshot(id uint32, data []byte, err error) {
+func (h *Hub) resolveSnapshot(c *conn, id uint32, data []byte, err error) {
 	h.mu.Lock()
-	ch := h.snaps[id]
+	req := h.snaps[id]
 	h.mu.Unlock()
-	if ch == nil {
+	if req == nil || req.owner != c {
 		return
 	}
 	if data != nil {
 		data = append([]byte(nil), data...)
 	}
 	select {
-	case ch <- snapResult{data: data, err: err}:
+	case req.ch <- snapResult{data: data, err: err}:
 	default:
 	}
 }
@@ -396,21 +450,75 @@ type outMsg struct {
 }
 
 type conn struct {
-	h        *Hub
-	ws       *websocket.Conn
-	clientID int64
-	name     string
-	status   string // guarded by hub.mu
-	out      chan outMsg
-	done     chan struct{}
-	once     sync.Once
+	h         *Hub
+	ws        *websocket.Conn
+	clientID  int64
+	name      string
+	status    string // guarded by hub.mu
+	out       chan outMsg
+	control   chan protocol.Envelope
+	controlWG sync.WaitGroup
+	done      chan struct{}
+	once      sync.Once
 }
 
 func (c *conn) close() {
 	c.once.Do(func() {
 		close(c.done)
-		_ = c.ws.Close()
+		if c.ws != nil {
+			_ = c.ws.Close()
+		}
 	})
+}
+
+const cameraStatusBatchDelay = 200 * time.Millisecond
+
+// controlWorker performs database and camera-control work independently of
+// the media read loop. TouchClient and camera status updates also run here
+// instead of blocking video.
+func (h *Hub) controlWorker(c *conn) {
+	defer c.controlWG.Done()
+	touch := time.NewTicker(time.Minute)
+	defer touch.Stop()
+	statusTick := time.NewTicker(cameraStatusBatchDelay)
+	defer statusTick.Stop()
+	pending := map[string]bool{}
+	flush := func() {
+		if len(pending) == 0 {
+			return
+		}
+		ids, err := h.db.SetCameraOnlineBatch(c.clientID, pending)
+		if err != nil {
+			log.Printf("client %d: batch camera status: %v", c.clientID, err)
+			return
+		}
+		for uid, online := range pending {
+			if id := ids[uid]; id > 0 {
+				h.Events.Publish("camera_status", map[string]any{"camera_id": id, "client_id": c.clientID, "online": online})
+			}
+		}
+		pending = map[string]bool{}
+	}
+	for {
+		select {
+		case <-c.done:
+			flush()
+			return
+		case <-touch.C:
+			_ = h.db.TouchClient(c.clientID)
+		case <-statusTick.C:
+			flush()
+		case env := <-c.control:
+			if env.Type == protocol.TypeCameraStatus {
+				var m protocol.CameraStatus
+				if json.Unmarshal(env.Data, &m) == nil {
+					pending[m.ID] = m.Online
+					continue
+				}
+			}
+			h.handleControl(c, env)
+		}
+	}
 }
 
 // sendJSON queues a control message (never blocks).
@@ -457,13 +565,35 @@ var upgrader = websocket.Upgrader{
 	CheckOrigin:     func(r *http.Request) bool { return true }, // clients are not browsers
 }
 
+// replaceClientConnLocked atomically replaces a client connection and its
+// upstream ownership. Requires hub.mu.
+func (h *Hub) replaceClientConnLocked(old, new *conn) {
+	if old != nil {
+		if !h.disconnectedAt.IsZero() {
+			h.reconnectDuration.Store(int64(time.Since(h.disconnectedAt)))
+			h.disconnectedAt = time.Time{}
+		}
+		h.reconnects.Add(1)
+		old.close()
+		for _, s := range h.streams {
+			if s.clientID == old.clientID {
+				h.stopLocked(s, false)
+			}
+		}
+	}
+	h.conns[new.clientID] = new
+	if new.status == protocol.StatusApproved {
+		h.startClientStreamsLocked(new.clientID)
+	}
+}
+
 // HandleClientWS serves the WebSocket endpoint that clients connect to.
 func (h *Hub) HandleClientWS(w http.ResponseWriter, r *http.Request, ip string, audit func(action, target, details string)) {
 	ws, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
-	ws.SetReadLimit(32 << 20)
+	ws.SetReadLimit(protocol.MaxMessageSize)
 	_ = ws.SetReadDeadline(time.Now().Add(15 * time.Second))
 	typ, msg, err := ws.ReadMessage()
 	if err != nil || typ != websocket.TextMessage {
@@ -499,7 +629,9 @@ func (h *Hub) HandleClientWS(w http.ResponseWriter, r *http.Request, ip string, 
 		_ = h.db.UpdateClientSeen(cl)
 	}
 
-	c := &conn{h: h, ws: ws, clientID: cl.ID, name: cl.Name, status: cl.Status, out: make(chan outMsg, 512), done: make(chan struct{})}
+	c := &conn{h: h, ws: ws, clientID: cl.ID, name: cl.Name, status: cl.Status, out: make(chan outMsg, 512), control: make(chan protocol.Envelope, 64), done: make(chan struct{})}
+	c.controlWG.Add(1)
+	go h.controlWorker(c)
 	go c.writer()
 
 	status := protocol.Status{}
@@ -531,22 +663,18 @@ func (h *Hub) HandleClientWS(w http.ResponseWriter, r *http.Request, ip string, 
 	c.sendJSON(protocol.TypeStatus, status)
 
 	h.mu.Lock()
-	if old := h.conns[cl.ID]; old != nil {
-		old.close()
-	}
-	h.conns[cl.ID] = c
-	if c.status == protocol.StatusApproved {
-		h.startClientStreamsLocked(cl.ID)
-	}
+	h.replaceClientConnLocked(h.conns[cl.ID], c)
 	h.mu.Unlock()
 	log.Printf("client connected: %s (%s) status=%s", cl.Name, ip, cl.Status)
 	h.Events.Publish("client_status", map[string]any{"client_id": cl.ID, "online": true, "last_seen": db.Now()})
 
 	defer func() {
 		c.close()
+		c.controlWG.Wait()
 		h.mu.Lock()
 		current := h.conns[cl.ID] == c
 		if current {
+			h.disconnectedAt = time.Now()
 			delete(h.conns, cl.ID)
 			for _, s := range h.streams {
 				if s.clientID == cl.ID {
@@ -567,16 +695,11 @@ func (h *Hub) HandleClientWS(w http.ResponseWriter, r *http.Request, ip string, 
 	ws.SetPongHandler(func(string) error {
 		return ws.SetReadDeadline(time.Now().Add(45 * time.Second))
 	})
-	lastTouch := time.Now()
 	for {
 		_ = ws.SetReadDeadline(time.Now().Add(45 * time.Second))
 		typ, msg, err := ws.ReadMessage()
 		if err != nil {
 			return
-		}
-		if time.Since(lastTouch) > time.Minute {
-			lastTouch = time.Now()
-			_ = h.db.TouchClient(cl.ID)
 		}
 		if typ == websocket.BinaryMessage {
 			f, err := protocol.DecodeBin(msg)
@@ -587,18 +710,31 @@ func (h *Hub) HandleClientWS(w http.ResponseWriter, r *http.Request, ip string, 
 			case protocol.BinVideo:
 				h.onVideo(c, f)
 			case protocol.BinSnapshot:
-				h.resolveSnapshot(f.ID, f.Payload, nil)
+				h.resolveSnapshot(c, f.ID, f.Payload, nil)
 			}
 			continue
 		}
 		if err := json.Unmarshal(msg, &env); err != nil {
 			continue
 		}
-		h.handleControl(c, env)
+		select {
+		case c.control <- env:
+		case <-c.done:
+			return
+		default:
+			log.Printf("client %d: control queue full, closing", c.clientID)
+			return
+		}
 	}
 }
 
 func (h *Hub) handleControl(c *conn, env protocol.Envelope) {
+	h.mu.Lock()
+	current := h.conns[c.clientID] == c
+	h.mu.Unlock()
+	if !current {
+		return
+	}
 	switch env.Type {
 	case protocol.TypeCameras:
 		var m protocol.Cameras
@@ -642,7 +778,7 @@ func (h *Hub) handleControl(c *conn, env protocol.Envelope) {
 	case protocol.TypeSnapshotErr:
 		var m protocol.SnapshotErr
 		if json.Unmarshal(env.Data, &m) == nil {
-			h.resolveSnapshot(m.ReqID, nil, errors.New(m.Error))
+			h.resolveSnapshot(c, m.ReqID, nil, errors.New(m.Error))
 		}
 	}
 }

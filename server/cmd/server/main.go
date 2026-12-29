@@ -23,6 +23,7 @@ import (
 	"cvms/server/internal/stream"
 	"cvms/server/web"
 	"cvms/shared/appdir"
+	"cvms/shared/ffmpegx"
 	"cvms/shared/svc"
 )
 
@@ -89,6 +90,7 @@ func openDB(cfgPath string) (*config.Config, *db.DB, error) {
 
 func run(ctx context.Context, cfgPath string) error {
 	log.Printf("CVMS server %s starting", version)
+	defer ffmpegx.Cleanup()
 	cfg, d, err := openDB(cfgPath)
 	if err != nil {
 		return err
@@ -100,6 +102,7 @@ func run(ctx context.Context, cfgPath string) error {
 
 	h := hub.New(d, cfg)
 	go h.Run(ctx)
+	defer h.Close()
 
 	rtc, err := stream.NewWebRTC(cfg.WebRTC)
 	if err != nil {
@@ -109,6 +112,7 @@ func run(ctx context.Context, cfgPath string) error {
 	}
 
 	srv := api.New(cfg, d, h, rtc, web.FS(), version)
+	defer srv.Close()
 	srv.SetService(spec)
 	go srv.RunMaintenance(ctx)
 	go srv.EnsureAutostart()
@@ -148,6 +152,8 @@ func run(ctx context.Context, cfgPath string) error {
 			return err
 		}
 	}
+	h.Close()
+	srv.Close()
 	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = hs.Shutdown(sctx)
