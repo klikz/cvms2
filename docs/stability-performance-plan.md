@@ -82,6 +82,7 @@ Goal: fix the correctness and lifecycle issues found in the client/server audit,
 - [x] Prepare a staged deployment runbook with backup, monitoring and rollback instructions.
 - [x] Perform an isolated local staged canary with alternate ports and temporary data directories.
 - [x] Perform an isolated user-mode staged deployment from the default builds directories (autostart disabled; HTTP and client connection verified).
+- [x] Verify staged deployment clean shutdown, configuration/database backup and restart persistence.
 - [ ] Install and verify system services (requires administrator authentication).
 - [x] Create small, reviewable commits.
 
@@ -103,5 +104,6 @@ Goal: fix the correctness and lifecycle issues found in the client/server audit,
 - Fourth implementation round: live WebRTC offer/answer and RTP packet delivery passed with a real Pion peer and race detection; full server tests pass.
 - Fifth implementation round: CUDA still fails with `CUDA_ERROR_OUT_OF_MEMORY`; VAAPI `nvidia`, `iHD` and `i965` driver attempts all fail to initialize. `docs/hardware-validation.md` records the evidence and exact re-test commands.
 - Fifth implementation round also started a user-mode staged server/client instance from `server/builds` and `client/builds` with autostart disabled and CPU fallback. Server HTTP 401 (authentication required), client HTTP 200, and client connection were verified; the processes remain running. System service installation was not performed because sudo requires authentication.
+- Sixth implementation round: clean SIGTERM shutdown, configuration/database backup and restart persistence passed; replacement server/client processes are running and HTTP checks pass. Full server tests also pass with the staged instance active.
 - Small commits are used for each implementation round.
 - Remaining: system service installation and CUDA/VAAPI/QSV/D3D11VA validation (see `docs/hardware-validation.md`).
