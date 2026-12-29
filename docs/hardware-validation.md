@@ -48,6 +48,8 @@ A successful command must produce video without a device-initialization error.
 QSV and D3D11VA require their respective hardware and should remain marked
 unverified on this machine.
 
-Production deployment is a separate operation and requires explicit approval,
-configuration/database backup, monitoring, and the rollback steps in
-`docs/deployment-runbook.md`.
+A user-mode staged instance was started from `server/builds` and `client/builds`;
+system service installation was not performed because passwordless sudo is
+unavailable. No critical GPU process was stopped and no driver was installed.
+System service deployment requires administrator authentication and the backup,
+monitoring, and rollback steps in `docs/deployment-runbook.md`.

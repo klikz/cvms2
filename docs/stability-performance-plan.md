@@ -81,7 +81,8 @@ Goal: fix the correctness and lifecycle issues found in the client/server audit,
 - [ ] Validate CUDA, VAAPI, QSV and D3D11VA where hardware is available (CUDA remains blocked by GPU memory; VAAPI returned a driver error).
 - [x] Prepare a staged deployment runbook with backup, monitoring and rollback instructions.
 - [x] Perform an isolated local staged canary with alternate ports and temporary data directories.
-- [ ] Perform the production staged deployment.
+- [x] Perform an isolated user-mode staged deployment from the default builds directories (autostart disabled; HTTP and client connection verified).
+- [ ] Install and verify system services (requires administrator authentication).
 - [x] Create small, reviewable commits.
 
 ## Progress log
@@ -101,5 +102,6 @@ Goal: fix the correctness and lifecycle issues found in the client/server audit,
 - Third implementation round: live MSE/fMP4 integration passed with a real WebSocket/fMP4 peer and race detection; RTSP H.264/H.265 `TestPlay` and `TestDisconnect` passed with real RTP peers. Full server tests pass.
 - Fourth implementation round: live WebRTC offer/answer and RTP packet delivery passed with a real Pion peer and race detection; full server tests pass.
 - Fifth implementation round: CUDA still fails with `CUDA_ERROR_OUT_OF_MEMORY`; VAAPI `nvidia`, `iHD` and `i965` driver attempts all fail to initialize. `docs/hardware-validation.md` records the evidence and exact re-test commands.
+- Fifth implementation round also started a user-mode staged server/client instance from `server/builds` and `client/builds` with autostart disabled and CPU fallback. Server HTTP 401 (authentication required), client HTTP 200, and client connection were verified; the processes remain running. System service installation was not performed because sudo requires authentication.
 - Small commits are used for each implementation round.
-- Remaining: CUDA/VAAPI/QSV/D3D11VA validation (see `docs/hardware-validation.md`) and production staged deployment.
+- Remaining: system service installation and CUDA/VAAPI/QSV/D3D11VA validation (see `docs/hardware-validation.md`).
