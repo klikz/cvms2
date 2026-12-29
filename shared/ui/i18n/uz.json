@@ -353,7 +353,7 @@
   "settings.hw_none": "O'chirilgan (faqat CPU)",
   "settings.gpu_device": "GPU qurilma",
   "settings.gpu_device_ph": "Bo'sh: birinchi GPU",
-  "settings.gpu_device_hint": "Bir nechta GPU bo'lsa: indeks (0, 1) yoki /dev/dri/renderD129",
+  "settings.gpu_device_hint": "GPU indeksi (CUDA/D3D11VA) yoki Linux’da VAAPI/QSV uchun /dev/dri/renderD129",
   "settings.snapshot_concurrency": "Bir vaqtdagi rasm olish",
   "settings.snapshot_concurrency_hint": "Bir vaqtda ishlaydigan ffmpeg soni",
   "dash.transcodes": "{n} transcode",

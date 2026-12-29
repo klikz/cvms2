@@ -10,6 +10,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -82,11 +84,39 @@ func (p Pipeline) GPU() bool { return p.HWAccel != "" || p.Encoder != "libx264" 
 
 var cpuPipeline = Pipeline{Name: "CPU → libx264", Encoder: "libx264"}
 
+var driDir = "/dev/dri"
+
+func numericDevice(dev string) bool {
+	_, err := strconv.Atoi(dev)
+	return err == nil
+}
+
 func vaapiDevice(dev string) string {
 	if dev == "" {
 		return "/dev/dri/renderD128"
 	}
-	return dev
+	if strings.HasPrefix(dev, "/dev/") {
+		return dev
+	}
+	index, err := strconv.Atoi(dev)
+	if err != nil || index < 0 {
+		return dev
+	}
+	entries, err := os.ReadDir(driDir)
+	if err != nil {
+		return dev
+	}
+	var nodes []string
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "renderD") {
+			nodes = append(nodes, entry.Name())
+		}
+	}
+	sort.Strings(nodes)
+	if index >= len(nodes) {
+		return dev
+	}
+	return filepath.Join(driDir, nodes[index])
 }
 
 // hwInput returns the hwaccel input arguments. keepOnGPU keeps decoded
@@ -112,9 +142,16 @@ func (p Pipeline) hwInput(keepOnGPU bool) []string {
 			if p.Device != "" {
 				a = append(a, "-hwaccel_device", p.Device)
 			}
+			if keepOnGPU {
+				a = append(a, "-hwaccel_output_format", "d3d11va")
+			}
 			return a
 		}
-		return []string{"-hwaccel", "vaapi", "-vaapi_device", vaapiDevice(p.Device)}
+		a := []string{"-hwaccel", "vaapi", "-vaapi_device", vaapiDevice(p.Device)}
+		if keepOnGPU {
+			a = append(a, "-hwaccel_output_format", "vaapi")
+		}
+		return a
 	case "vaapi":
 		a := []string{"-hwaccel", "vaapi", "-vaapi_device", vaapiDevice(p.Device)}
 		if keepOnGPU {
@@ -125,6 +162,9 @@ func (p Pipeline) hwInput(keepOnGPU bool) []string {
 		a := []string{"-hwaccel", "d3d11va"}
 		if p.Device != "" {
 			a = append(a, "-hwaccel_device", p.Device)
+		}
+		if keepOnGPU {
+			a = append(a, "-hwaccel_output_format", "d3d11va")
 		}
 		return a
 	}
@@ -143,8 +183,8 @@ func (p Pipeline) DecodeInputArgs() []string { return p.hwInput(false) }
 func (p Pipeline) EncodeArgs() []string { return p.EncodeArgsScaled(0, 0) }
 
 // EncodeArgsScaled is EncodeArgs with the output scaled down to w×h
-// (0 keeps the source size). The CPU scaler keeps the aspect ratio
-// (height derived from w); GPU scalers use w×h as given.
+// (0 keeps the source size). When both dimensions are supplied, every
+// pipeline produces exactly that size so metadata and output stay consistent.
 func (p Pipeline) EncodeArgsScaled(w, h int) []string {
 	var a, vf []string
 	size := ""
@@ -152,7 +192,9 @@ func (p Pipeline) EncodeArgsScaled(w, h int) []string {
 		size = fmt.Sprintf("w=%d:h=%d:", w, h)
 	}
 	cpuScale := func() {
-		if w > 0 {
+		if w > 0 && h > 0 {
+			vf = append(vf, fmt.Sprintf("scale=%d:%d", w, h))
+		} else if w > 0 {
 			vf = append(vf, fmt.Sprintf("scale=%d:-2", w))
 		}
 	}
@@ -161,6 +203,12 @@ func (p Pipeline) EncodeArgsScaled(w, h int) []string {
 		vf = append(vf, "scale_cuda="+size+"format=nv12")
 	case "vaapi":
 		vf = append(vf, "scale_vaapi="+size+"format=nv12")
+	case "qsv":
+		if runtime.GOOS != "windows" && w > 0 {
+			vf = append(vf, "scale_vaapi="+size+"format=nv12")
+		} else {
+			cpuScale()
+		}
 	default:
 		cpuScale()
 	}
@@ -224,6 +272,14 @@ func candidates(hwaccel, encoder, device string) []Pipeline {
 			continue
 		}
 		p.Device = device
+		if (k == "vaapi" || k == "qsv") && runtime.GOOS != "windows" && numericDevice(device) {
+			resolved := vaapiDevice(device)
+			if resolved == device {
+				// A numeric VAAPI/QSV device is not a valid FFmpeg device path.
+				continue
+			}
+			p.Device = resolved
+		}
 		if encoder != "" && encoder != "auto" {
 			p.Encoder = encoder
 			p.Name = strings.SplitN(p.Name, " → ", 2)[0] + " → " + encoder
@@ -242,11 +298,19 @@ type pipeEntry struct {
 }
 
 var (
-	pipeMu    sync.Mutex
-	pipeCache = map[string]*pipeEntry{}
-	testClip  string
-	clipOnce  sync.Once
+	pipeMu         sync.Mutex
+	pipeCache      = map[string]*pipeEntry{}
+	pipelineClosed bool
+	probeWG        sync.WaitGroup
+	probeCtx       context.Context
+	probeCancel    context.CancelFunc
+	testClip       string
+	clipMu         sync.Mutex
 )
+
+func init() {
+	probeCtx, probeCancel = context.WithCancel(context.Background())
+}
 
 const (
 	retryFirst = time.Minute
@@ -265,8 +329,37 @@ const (
 // re-checked with backoff (1 min .. 30 min), because at boot an OS service
 // can start before the GPU driver is ready.
 func PickPipeline(ffmpeg, hwaccel, encoder, device string) Pipeline {
-	key := ffmpeg + "|" + hwaccel + "|" + encoder + "|" + device
 	pipeMu.Lock()
+	closed := pipelineClosed
+	pipeMu.Unlock()
+	if closed {
+		return cpuPipeline
+	}
+	key := ffmpeg + "|" + hwaccel + "|" + encoder + "|" + device
+	if hwaccel == "none" || hwaccel == "cpu" {
+		p := cpuPipeline
+		if encoder != "" && encoder != "auto" {
+			p = Pipeline{Name: "CPU → " + encoder, Encoder: encoder}
+		}
+		pipeMu.Lock()
+		if pipelineClosed {
+			pipeMu.Unlock()
+			return cpuPipeline
+		}
+		if e, ok := pipeCache[key]; ok {
+			p = e.p
+			pipeMu.Unlock()
+			return p
+		}
+		pipeCache[key] = &pipeEntry{p: p, final: true}
+		pipeMu.Unlock()
+		return p
+	}
+	pipeMu.Lock()
+	if pipelineClosed {
+		pipeMu.Unlock()
+		return cpuPipeline
+	}
 	e, ok := pipeCache[key]
 	if !ok {
 		e = &pipeEntry{p: cpuPipeline, backoff: retryFirst}
@@ -279,24 +372,28 @@ func PickPipeline(ffmpeg, hwaccel, encoder, device string) Pipeline {
 	}
 	e.probing = true
 	p := e.p
+	probeWG.Add(1)
 	pipeMu.Unlock()
-	go probePipeline(key, ffmpeg, hwaccel, encoder, device, !ok)
+	go func() {
+		defer probeWG.Done()
+		probePipeline(probeCtx, key, ffmpeg, hwaccel, encoder, device, !ok)
+	}()
 	return p
 }
 
 // probePipeline verifies the GPU candidates for one key in the background
 // and commits the result to the cache. Exactly one probe runs per key;
 // first reports that no entry existed before (for one-time logging).
-func probePipeline(key, ffmpeg, hwaccel, encoder, device string, first bool) {
+func probePipeline(ctx context.Context, key, ffmpeg, hwaccel, encoder, device string, first bool) {
 	p := cpuPipeline
 	if encoder != "" && encoder != "auto" && (hwaccel == "none" || hwaccel == "cpu") {
 		p = Pipeline{Name: "CPU → " + encoder, Encoder: encoder}
 	}
 	cands := candidates(hwaccel, encoder, device)
-	clip := clipPath(ffmpeg)
+	clip := clipPath(ctx, ffmpeg)
 	found := false
 	for _, c := range cands {
-		if err := testPipeline(ffmpeg, clip, c); err != nil {
+		if err := testPipeline(ctx, ffmpeg, clip, c); err != nil {
 			if first { // log reasons once, not on every retry
 				log.Printf("ffmpeg: GPU pipeline %q unavailable: %v", c.Name, err)
 			}
@@ -329,25 +426,27 @@ func probePipeline(key, ffmpeg, hwaccel, encoder, device string, first bool) {
 	}
 }
 
-// clipPath creates a tiny H.265 test clip once (H.264 if libx265 is missing).
-// The file name includes the pid, so a server and a client on the same host
-// never read each other's half-written clip.
-func clipPath(ffmpeg string) string {
-	clipOnce.Do(func() {
-		dir := os.TempDir()
-		for _, c := range []struct{ codec, ext string }{{"libx265", "hevc"}, {"libx264", "h264"}} {
-			f := filepath.Join(dir, fmt.Sprintf("cvms-gputest-%d.%s", os.Getpid(), c.ext))
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			err := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=640x360:r=10",
-				"-frames:v", "10", "-pix_fmt", "yuv420p", "-c:v", c.codec, "-f", c.ext, f).Run()
-			cancel()
-			if err == nil {
-				testClip = f
-				return
-			}
+// clipPath reuses a successfully generated test clip. Failed generation is
+// retried on a later probe instead of being cached forever.
+func clipPath(ctx context.Context, ffmpeg string) string {
+	clipMu.Lock()
+	defer clipMu.Unlock()
+	if testClip != "" {
+		return testClip
+	}
+	dir := os.TempDir()
+	for _, c := range []struct{ codec, ext string }{{"libx265", "hevc"}, {"libx264", "h264"}} {
+		f := filepath.Join(dir, fmt.Sprintf("cvms-gputest-%d.%s", os.Getpid(), c.ext))
+		runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		err := exec.CommandContext(runCtx, ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=640x360:r=10",
+			"-frames:v", "10", "-pix_fmt", "yuv420p", "-c:v", c.codec, "-f", c.ext, f).Run()
+		cancel()
+		if err == nil {
+			testClip = f
+			return f
 		}
-	})
-	return testClip
+	}
+	return ""
 }
 
 // TestArgs builds the ffmpeg arguments used to verify a pipeline.
@@ -368,15 +467,54 @@ func TestArgs(p Pipeline, clip string) []string {
 	return append(args, "-f", "null", "-")
 }
 
+type tailWriter struct {
+	mu  sync.Mutex
+	b   []byte
+	max int
+}
+
+func (w *tailWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.max <= 0 {
+		w.max = 4096
+	}
+	if len(p) >= w.max {
+		w.b = append(w.b[:0], p[len(p)-w.max:]...)
+		return len(p), nil
+	}
+	w.b = append(w.b, p...)
+	if len(w.b) > w.max {
+		start := len(w.b) - w.max
+		copy(w.b, w.b[start:])
+		w.b = w.b[:w.max]
+	}
+	return len(p), nil
+}
+
+func (w *tailWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return string(w.b)
+}
+
 // testPipeline runs a short transcode; the error carries ffmpeg's message.
-func testPipeline(ffmpeg, clip string, p Pipeline) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+func testPipeline(ctx context.Context, ffmpeg, clip string, p Pipeline) error {
+	if clip == "" && p.GPU() {
+		return fmt.Errorf("GPU test clip unavailable")
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, ffmpeg, TestArgs(p, clip)...).CombinedOutput()
+	var out tailWriter
+	out.max = 4096
+	cmd := exec.CommandContext(runCtx, ffmpeg, TestArgs(p, clip)...)
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	err := cmd.Run()
 	if err == nil {
 		return nil
 	}
-	msg := strings.TrimSpace(string(out))
+	msg := strings.TrimSpace(out.String())
 	if len(msg) > 400 {
 		msg = msg[len(msg)-400:]
 	}
@@ -384,6 +522,27 @@ func testPipeline(ffmpeg, clip string, p Pipeline) error {
 		return err
 	}
 	return fmt.Errorf("%v: %s", err, strings.ReplaceAll(msg, "\n", " | "))
+}
+
+// Cleanup cancels background probes, waits for them and removes temporary
+// test clips. It is intended to be called during application shutdown.
+func Cleanup() {
+	pipeMu.Lock()
+	pipelineClosed = true
+	pipeMu.Unlock()
+	if probeCancel != nil {
+		probeCancel()
+	}
+	probeWG.Wait()
+	clipMu.Lock()
+	if testClip != "" {
+		_ = os.Remove(testClip)
+		testClip = ""
+	}
+	clipMu.Unlock()
+	for _, ext := range []string{"hevc", "h264"} {
+		_ = os.Remove(filepath.Join(os.TempDir(), fmt.Sprintf("cvms-gputest-%d.%s", os.Getpid(), ext)))
+	}
 }
 
 // SnapshotPipeline returns the pipeline used for GPU-decoded snapshots;

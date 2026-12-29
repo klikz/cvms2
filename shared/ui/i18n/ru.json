@@ -353,7 +353,7 @@
   "settings.hw_none": "Выключено (только CPU)",
   "settings.gpu_device": "GPU-устройство",
   "settings.gpu_device_ph": "Пусто: первый GPU",
-  "settings.gpu_device_hint": "Если GPU несколько: индекс (0, 1) или /dev/dri/renderD129",
+  "settings.gpu_device_hint": "Индекс GPU (CUDA/D3D11VA) или /dev/dri/renderD129 для VAAPI/QSV в Linux",
   "settings.snapshot_concurrency": "Одновременных снимков",
   "settings.snapshot_concurrency_hint": "Сколько ffmpeg одновременно",
   "dash.transcodes": "{n} перекод.",

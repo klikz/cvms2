@@ -353,7 +353,7 @@
   "settings.hw_none": "Off (CPU only)",
   "settings.gpu_device": "GPU device",
   "settings.gpu_device_ph": "Empty: first GPU",
-  "settings.gpu_device_hint": "With several GPUs: index (0, 1) or /dev/dri/renderD129",
+  "settings.gpu_device_hint": "GPU index (CUDA/D3D11VA) or /dev/dri/renderD129 for VAAPI/QSV on Linux",
   "settings.snapshot_concurrency": "Parallel snapshots",
   "settings.snapshot_concurrency_hint": "Max ffmpeg processes at once",
   "dash.transcodes": "{n} transcoding",

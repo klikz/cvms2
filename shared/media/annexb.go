@@ -3,6 +3,7 @@ package media
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 )
 
@@ -98,7 +99,7 @@ func startsNewAU(codec string, nal []byte) bool {
 		return false
 	}
 	switch {
-	case t == 1 || t == 5:
+	case t == 1 || t == 2 || t == 5:
 		// first_mb_in_slice == 0 -> ue(v) starts with bit 1
 		return len(nal) > 1 && nal[1]&0x80 != 0
 	case t == 6, t == 7, t == 8, t == 9, (t >= 14 && t <= 18):
@@ -122,22 +123,74 @@ func IsKeyframe(codec string, au AU) bool {
 	return false
 }
 
+const (
+	defaultMaxNALBytes = 16 << 20
+	defaultMaxAUBytes  = 64 << 20
+)
+
 // AUReader reads an Annex-B stream and yields complete access units.
 type AUReader struct {
-	r      io.Reader
-	codec  string
-	buf    []byte
-	scan   int
-	synced bool
-	cur    AU
-	curVCL bool
-	tmp    []byte
-	eof    bool
+	r        io.Reader
+	codec    string
+	buf      []byte
+	scan     int
+	synced   bool
+	cur      AU
+	curVCL   bool
+	curBytes int
+	tmp      []byte
+
+	// terminalErr is set when the underlying reader can produce no more data.
+	// nextErr delays that error until the current complete AU has been returned.
+	terminalErr error
+	nextErr     error
+	maxNALBytes int
+	maxAUBytes  int
 }
 
 // NewAUReader creates a reader for codec "h264" or "h265".
 func NewAUReader(r io.Reader, codec string) *AUReader {
-	return &AUReader{r: r, codec: codec, tmp: make([]byte, 64*1024)}
+	return &AUReader{
+		r: r, codec: codec, tmp: make([]byte, 64*1024),
+		maxNALBytes: defaultMaxNALBytes, maxAUBytes: defaultMaxAUBytes,
+	}
+}
+
+func (a *AUReader) nalLimit() int {
+	if a.maxNALBytes > 0 {
+		return a.maxNALBytes
+	}
+	return defaultMaxNALBytes
+}
+
+func (a *AUReader) auLimit() int {
+	if a.maxAUBytes > 0 {
+		return a.maxAUBytes
+	}
+	return defaultMaxAUBytes
+}
+
+func (a *AUReader) resetAU() {
+	a.cur = nil
+	a.curVCL = false
+	a.curBytes = 0
+}
+
+// ownedNAL returns an independent NAL buffer. AUs can be queued for viewers
+// while the reader continues, so they must not alias a.buf.
+func (a *AUReader) ownedNAL(nal []byte) ([]byte, error) {
+	if len(nal) > a.nalLimit() {
+		return nil, fmt.Errorf("NAL unit exceeds %d bytes", a.nalLimit())
+	}
+	return append([]byte(nil), nal...), nil
+}
+
+func (a *AUReader) compact() {
+	// Keep the two bytes needed to recognize a start code split across reads.
+	if a.scan > 64*1024 && a.scan >= len(a.buf)/2 {
+		a.buf = append([]byte(nil), a.buf[a.scan:]...)
+		a.scan = 0
+	}
 }
 
 func (a *AUReader) readNAL() ([]byte, error) {
@@ -145,75 +198,112 @@ func (a *AUReader) readNAL() ([]byte, error) {
 		if !a.synced {
 			if i := bytes.Index(a.buf, startCode); i >= 0 {
 				a.buf = a.buf[i+3:]
+				if len(a.buf) == 0 {
+					a.buf = nil
+				}
 				a.synced = true
 				a.scan = 0
 				continue
 			}
+			if a.terminalErr != nil {
+				return nil, a.terminalErr
+			}
 			if len(a.buf) > 2 {
-				a.buf = a.buf[len(a.buf)-2:]
+				a.buf = append([]byte(nil), a.buf[len(a.buf)-2:]...)
 			}
 		} else {
 			if a.scan > len(a.buf) {
 				a.scan = 0
 			}
+			a.compact()
 			if i := bytes.Index(a.buf[a.scan:], startCode); i >= 0 {
 				i += a.scan
 				nal := trimTrailingZeros(a.buf[:i])
 				a.buf = a.buf[i+3:]
-				a.scan = 0
-				if len(nal) > 0 {
-					return nal, nil
+				if len(a.buf) == 0 {
+					a.buf = nil
 				}
-				continue
+				a.scan = 0
+				if len(nal) == 0 {
+					continue
+				}
+				out, err := a.ownedNAL(nal)
+				if err != nil {
+					return nil, err
+				}
+				return out, nil
 			}
 			if len(a.buf) > 2 {
 				a.scan = len(a.buf) - 2
 			}
+			if len(a.buf)-a.scan > a.nalLimit() {
+				a.buf = nil
+				a.scan = 0
+				a.synced = false
+				return nil, fmt.Errorf("NAL unit exceeds %d bytes", a.nalLimit())
+			}
 		}
-		if a.eof {
+		if a.terminalErr != nil {
 			if a.synced && len(a.buf) > 0 {
 				nal := trimTrailingZeros(a.buf)
 				a.buf = nil
 				a.scan = 0
 				if len(nal) > 0 {
-					return nal, nil
+					out, err := a.ownedNAL(nal)
+					if err != nil {
+						return nil, err
+					}
+					return out, nil
 				}
 			}
-			return nil, io.EOF
+			return nil, a.terminalErr
 		}
+		a.compact()
 		n, err := a.r.Read(a.tmp)
 		if n > 0 {
 			a.buf = append(a.buf, a.tmp[:n]...)
 		}
 		if err != nil {
-			if err == io.EOF {
-				a.eof = true
-				continue
-			}
-			return nil, err
+			// Keep any bytes returned with the error and parse them first.
+			a.terminalErr = err
 		}
 	}
 }
 
 // Next returns the next complete access unit.
 func (a *AUReader) Next() (AU, error) {
+	if a.nextErr != nil {
+		return nil, a.nextErr
+	}
 	for {
 		nal, err := a.readNAL()
 		if err != nil {
-			if len(a.cur) > 0 && a.curVCL {
+			if err == io.EOF && len(a.cur) > 0 && a.curVCL {
 				au := a.cur
-				a.cur, a.curVCL = nil, false
+				a.resetAU()
+				a.nextErr = io.EOF
 				return au, nil
 			}
+			a.resetAU()
 			return nil, err
 		}
 		if a.curVCL && startsNewAU(a.codec, nal) {
+			if len(nal)+4 > a.auLimit() {
+				a.resetAU()
+				return nil, fmt.Errorf("access unit exceeds %d bytes", a.auLimit())
+			}
 			au := a.cur
 			a.cur = AU{nal}
 			a.curVCL = isVCL(a.codec, nal)
+			a.curBytes = len(nal) + 4
 			return au, nil
 		}
+		if a.curBytes+len(nal)+4 > a.auLimit() {
+			a.resetAU()
+			return nil, fmt.Errorf("access unit exceeds %d bytes", a.auLimit())
+		}
 		a.cur = append(a.cur, nal)
+		a.curBytes += len(nal) + 4
 		if isVCL(a.codec, nal) {
 			a.curVCL = true
 		}
@@ -229,6 +319,14 @@ type ParamCache struct {
 	PPS   []byte
 }
 
+func updateParameter(dst *[]byte, nal []byte) {
+	// Frames may still reference the old slice, so replace it rather than
+	// reusing its backing array when the parameter set changes.
+	if !bytes.Equal(*dst, nal) {
+		*dst = append([]byte(nil), nal...)
+	}
+}
+
 // Update stores parameter sets found in au.
 func (p *ParamCache) Update(au AU) {
 	for _, nal := range au {
@@ -236,18 +334,18 @@ func (p *ParamCache) Update(au AU) {
 		if p.Codec == "h265" {
 			switch t {
 			case 32:
-				p.VPS = append([]byte(nil), nal...)
+				updateParameter(&p.VPS, nal)
 			case 33:
-				p.SPS = append([]byte(nil), nal...)
+				updateParameter(&p.SPS, nal)
 			case 34:
-				p.PPS = append([]byte(nil), nal...)
+				updateParameter(&p.PPS, nal)
 			}
 		} else {
 			switch t {
 			case 7:
-				p.SPS = append([]byte(nil), nal...)
+				updateParameter(&p.SPS, nal)
 			case 8:
-				p.PPS = append([]byte(nil), nal...)
+				updateParameter(&p.PPS, nal)
 			}
 		}
 	}
@@ -261,22 +359,20 @@ func (p *ParamCache) Ready() bool {
 	return p.SPS != nil && p.PPS != nil
 }
 
-// Fix updates the cache and, for keyframes missing parameter sets,
-// returns the AU with cached parameter sets prepended.
+func requiredParameterNAL(codec string, nal []byte) bool {
+	t := NALType(codec, nal)
+	if codec == "h265" {
+		return t >= 32 && t <= 34
+	}
+	return t == 7 || t == 8
+}
+
+// Fix updates the cache and returns keyframes with a canonical VPS/SPS/PPS
+// prefix. Existing parameter NALs are removed from the original AU first, so
+// partially present sets are completed without duplicates.
 func (p *ParamCache) Fix(au AU) AU {
 	p.Update(au)
 	if !IsKeyframe(p.Codec, au) || !p.Ready() {
-		return au
-	}
-	hasSPS := false
-	for _, nal := range au {
-		t := NALType(p.Codec, nal)
-		if (p.Codec == "h265" && t == 33) || (p.Codec != "h265" && t == 7) {
-			hasSPS = true
-			break
-		}
-	}
-	if hasSPS {
 		return au
 	}
 	out := make(AU, 0, len(au)+3)
@@ -284,5 +380,10 @@ func (p *ParamCache) Fix(au AU) AU {
 		out = append(out, p.VPS)
 	}
 	out = append(out, p.SPS, p.PPS)
-	return append(out, au...)
+	for _, nal := range au {
+		if !requiredParameterNAL(p.Codec, nal) {
+			out = append(out, nal)
+		}
+	}
+	return out
 }

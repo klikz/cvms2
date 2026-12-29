@@ -176,6 +176,14 @@ const (
 // BinHeaderSize is the size of the binary frame header.
 const BinHeaderSize = 13
 
+// MaxMessageSize bounds a WebSocket message in both directions. The server
+// and client should apply the same limit before allocating a read buffer.
+const MaxMessageSize = 32 << 20
+
+// MaxBinaryPayloadSize is the largest media or snapshot payload accepted by
+// DecodeBin, excluding the fixed binary header.
+const MaxBinaryPayloadSize = MaxMessageSize - BinHeaderSize
+
 // BinFrame is a decoded binary frame.
 type BinFrame struct {
 	Type    byte
@@ -205,6 +213,9 @@ func AppendBinHeader(dst []byte, typ byte, id uint32, ts int64) []byte {
 func DecodeBin(b []byte) (BinFrame, error) {
 	if len(b) < BinHeaderSize {
 		return BinFrame{}, errors.New("short binary frame")
+	}
+	if len(b) > MaxMessageSize || len(b)-BinHeaderSize > MaxBinaryPayloadSize {
+		return BinFrame{}, errors.New("binary frame too large")
 	}
 	return BinFrame{
 		Type:    b[0],
