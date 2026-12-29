@@ -191,10 +191,7 @@ func (t *transcoder) releaseProcess() {
 
 // Close stops ffmpeg.
 func (t *transcoder) Close() {
-	t.once.Do(func() {
-		t.cancel()
-		t.releaseProcess()
-	})
+	t.once.Do(t.cancel)
 }
 
 type limitedWriter struct {
