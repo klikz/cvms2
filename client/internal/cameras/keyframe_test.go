@@ -2,6 +2,7 @@ package cameras
 
 import (
 	"bytes"
+	"context"
 	"os/exec"
 	"testing"
 	"time"
@@ -32,7 +33,7 @@ func TestDecodeKeyframe(t *testing.T) {
 	if !ok {
 		t.Fatal("keyframe not stored")
 	}
-	jpg, err := m.decodeKeyframe(kf, 0)
+	jpg, err := m.decodeKeyframe(context.Background(), kf, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

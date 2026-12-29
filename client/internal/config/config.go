@@ -234,19 +234,29 @@ func (s *Store) UI() UI {
 	return s.cfg.UI
 }
 
-// Update applies fn to the config and saves it.
+// Update applies fn to a copy of the config and saves it. The in-memory
+// config is swapped only after the save succeeds, so callback or disk errors
+// cannot leave memory and disk out of sync.
 func (s *Store) Update(fn func(c *Config) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := fn(s.cfg); err != nil {
+	next := *s.cfg
+	next.Cameras = append([]Camera(nil), s.cfg.Cameras...)
+	if err := fn(&next); err != nil {
 		return err
 	}
 	// Every camera write goes through here, whatever added it (manual,
 	// ONVIF, NVR import, server): never persist a broken stream URL.
-	for i := range s.cfg.Cameras {
-		NormalizeCamera(&s.cfg.Cameras[i])
+	for i := range next.Cameras {
+		NormalizeCamera(&next.Cameras[i])
 	}
-	return s.save()
+	old := s.cfg
+	s.cfg = &next
+	if err := s.save(); err != nil {
+		s.cfg = old
+		return err
+	}
+	return nil
 }
 
 // NormalizeCamera repairs malformed stream and snapshot URLs (for example

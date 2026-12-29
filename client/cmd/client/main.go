@@ -23,6 +23,7 @@ import (
 	"cvms/client/internal/webui"
 	"cvms/client/web"
 	"cvms/shared/appdir"
+	"cvms/shared/ffmpegx"
 	"cvms/shared/svc"
 )
 
@@ -91,6 +92,7 @@ func load(dir string) (*config.Store, error) {
 
 func run(ctx context.Context, dir string) error {
 	log.Printf("CVMS client %s starting", version)
+	defer ffmpegx.Cleanup()
 	store, err := load(dir)
 	if err != nil {
 		return err
@@ -111,6 +113,7 @@ func run(ctx context.Context, dir string) error {
 	cams := cameras.New(store)
 	go cams.Run(ctx)
 	tun := tunnel.New(store, cams, version)
+	defer tun.Close()
 	go tun.Run(ctx)
 
 	ui := webui.New(store, cams, tun, web.FS(), version)

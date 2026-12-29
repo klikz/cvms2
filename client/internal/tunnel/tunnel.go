@@ -45,12 +45,19 @@ type Status struct {
 	Since      time.Time `json:"since"`
 	Streams    int       `json:"streams"`
 	Transcodes int       `json:"transcodes"`
+	Processes  int       `json:"processes"`
+	Goroutines int       `json:"goroutines"`
 }
 
 // streamEntry identifies one running stream. The pointer is compared when a
 // stream ends, so a late finisher can never delete (or report on) a newer
 // stream that reuses the same id.
 type streamEntry struct{ cancel context.CancelFunc }
+
+type probeCacheEntry struct {
+	url    string
+	result cameras.ProbeResult
+}
 
 // Tunnel is the server connection manager.
 type Tunnel struct {
@@ -67,18 +74,25 @@ type Tunnel struct {
 
 	transcodes atomic.Int32
 	forced     atomic.Int32 // running "force H.264" transcodes
+	processes  atomic.Int32
+
+	probeMu    sync.Mutex
+	probeCache map[string]probeCacheEntry
 
 	// camera online changes waiting to be sent (latest per camera); sent by
 	// one goroutine so the status checker and stream readers never block
 	statusMu   sync.Mutex
 	statusPend map[string]bool
 	statusKick chan struct{}
+	done       chan struct{}
+	closeOnce  sync.Once
 }
 
 // New creates the tunnel.
 func New(store *config.Store, cams *cameras.Manager, version string) *Tunnel {
 	t := &Tunnel{store: store, cams: cams, version: version, reset: make(chan struct{}, 1), streams: map[uint32]*streamEntry{},
-		statusPend: map[string]bool{}, statusKick: make(chan struct{}, 1)}
+		statusPend: map[string]bool{}, statusKick: make(chan struct{}, 1), done: make(chan struct{}),
+		probeCache: map[string]probeCacheEntry{}}
 	t.status.State = StateDisconnected
 	cams.OnStatusChange(t.queueCameraStatus)
 	go t.statusSender()
@@ -98,15 +112,29 @@ func (t *Tunnel) queueCameraStatus(id string, online bool) {
 }
 
 func (t *Tunnel) statusSender() {
-	for range t.statusKick {
-		t.statusMu.Lock()
-		pend := t.statusPend
-		t.statusPend = map[string]bool{}
-		t.statusMu.Unlock()
-		for id, online := range pend {
-			t.sendJSON(protocol.TypeCameraStatus, protocol.CameraStatus{ID: id, Online: online})
+	for {
+		select {
+		case <-t.done:
+			return
+		case <-t.statusKick:
+			t.statusMu.Lock()
+			pend := t.statusPend
+			t.statusPend = map[string]bool{}
+			t.statusMu.Unlock()
+			for id, online := range pend {
+				t.sendJSON(protocol.TypeCameraStatus, protocol.CameraStatus{ID: id, Online: online})
+			}
 		}
 	}
+}
+
+// Close stops the status sender and releases the tunnel's goroutine.
+func (t *Tunnel) Close() {
+	t.closeOnce.Do(func() {
+		if t.done != nil {
+			close(t.done)
+		}
+	})
 }
 
 // Status returns the current status.
@@ -116,6 +144,8 @@ func (t *Tunnel) Status() Status {
 	s := t.status
 	s.Streams = len(t.streams)
 	s.Transcodes = int(t.transcodes.Load())
+	s.Processes = int(t.processes.Load())
+	s.Goroutines = runtime.NumGoroutine()
 	return s
 }
 
@@ -142,8 +172,22 @@ func (t *Tunnel) Reconnect() {
 	}
 }
 
-// CamerasChanged sends the updated camera list to the server.
+// CamerasChanged sends the updated camera list to the server and prunes
+// probe results belonging to removed cameras.
 func (t *Tunnel) CamerasChanged() {
+	cfg := t.store.Get()
+	valid := make(map[string]bool, len(cfg.Cameras)*2)
+	for _, cam := range cfg.Cameras {
+		valid[cam.ID+"/"+protocol.ProfileMain] = true
+		valid[cam.ID+"/"+protocol.ProfileSub] = true
+	}
+	t.probeMu.Lock()
+	for key := range t.probeCache {
+		if !valid[key] {
+			delete(t.probeCache, key)
+		}
+	}
+	t.probeMu.Unlock()
 	t.sendJSON(protocol.TypeCameras, protocol.Cameras{List: t.cams.Info()})
 }
 
@@ -239,6 +283,7 @@ func (t *Tunnel) session(ctx context.Context, cfg config.Config) error {
 	if err != nil {
 		return fmt.Errorf("connect: %w", err)
 	}
+	ws.SetReadLimit(protocol.MaxMessageSize)
 	c := &conn{ws: ws, ctrl: make(chan []byte, 256), media: make(chan []byte, 2000), done: make(chan struct{})}
 	go c.writer()
 	defer c.close()
@@ -423,6 +468,30 @@ func (t *Tunnel) startStream(parent context.Context, c *conn, m protocol.StreamS
 	}()
 }
 
+func (t *Tunnel) probeStream(ctx context.Context, cam config.Camera, profile, rtspURL string) (cameras.ProbeResult, error) {
+	key := cam.ID + "/" + profile
+	t.probeMu.Lock()
+	if entry, ok := t.probeCache[key]; ok && entry.url == rtspURL {
+		t.probeMu.Unlock()
+		return entry.result, nil
+	}
+	t.probeMu.Unlock()
+
+	result, err := t.cams.Probe(ctx, rtspURL)
+	if err != nil {
+		return cameras.ProbeResult{}, err
+	}
+	if _, exists := t.store.Camera(cam.ID); exists {
+		t.probeMu.Lock()
+		if t.probeCache == nil {
+			t.probeCache = map[string]probeCacheEntry{}
+		}
+		t.probeCache[key] = probeCacheEntry{url: rtspURL, result: result}
+		t.probeMu.Unlock()
+	}
+	return result, nil
+}
+
 // pushStream runs ffmpeg for one stream and sends access units.
 func (t *Tunnel) pushStream(ctx context.Context, c *conn, m protocol.StreamStart) error {
 	cam, ok := t.store.Camera(m.CameraID)
@@ -438,7 +507,7 @@ func (t *Tunnel) pushStream(ctx context.Context, c *conn, m protocol.StreamStart
 	}
 	codec := st.Codec
 	if codec != protocol.CodecH264 && codec != protocol.CodecH265 {
-		res, err := t.cams.Probe(ctx, rtspURL)
+		res, err := t.probeStream(ctx, cam, m.Profile, rtspURL)
 		if err != nil {
 			return err
 		}
@@ -571,6 +640,10 @@ func (t *Tunnel) runFFmpeg(ctx context.Context, c *conn, m protocol.StreamStart,
 	if err := cmd.Start(); err != nil {
 		return false, fmt.Errorf("start ffmpeg: %w", err)
 	}
+	t.processes.Add(1)
+	defer t.processes.Add(-1)
+	t.cams.RegisterStream(cam.ID, m.Profile, m.StreamID)
+	defer t.cams.UnregisterStream(cam.ID, m.Profile, m.StreamID)
 	c.sendJSON(protocol.TypeStreamInfo, protocol.StreamInfoMsg{StreamID: m.StreamID, Codec: outCodec, SourceCodec: src, Transcoded: transcode, Limited: limited})
 	if virtual {
 		log.Printf("stream %d start: %s sub from main (%s -> %s %dx%d via %s)", m.StreamID, cam.Name, src, outCodec, config.VirtualSubWidth, config.VirtualSubHeight, pipe.Name)
@@ -589,7 +662,6 @@ func (t *Tunnel) runFFmpeg(ctx context.Context, c *conn, m protocol.StreamStart,
 		dropped     int
 		lastDropLog time.Time
 	)
-	defer t.cams.ClearKeyframe(cam.ID, m.Profile)
 	for {
 		au, err := r.Next()
 		if err != nil {
@@ -606,7 +678,7 @@ func (t *Tunnel) runFFmpeg(ctx context.Context, c *conn, m protocol.StreamStart,
 			params.Update(au)
 			if key {
 				// snapshots are served from this instead of a new camera session
-				t.cams.SetKeyframe(cam.ID, m.Profile, outCodec, media.JoinAnnexB(params.Fix(au)))
+				t.cams.SetKeyframeForStream(cam.ID, m.Profile, m.StreamID, outCodec, media.JoinAnnexB(params.Fix(au)))
 			}
 		}
 		if needKey && !key {
@@ -690,7 +762,9 @@ const mediaQueueBytes = 4 << 20
 func (c *conn) close() {
 	c.once.Do(func() {
 		close(c.done)
-		_ = c.ws.Close()
+		if c.ws != nil {
+			_ = c.ws.Close()
+		}
 	})
 }
 

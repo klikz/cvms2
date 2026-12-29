@@ -15,6 +15,8 @@ import (
 // Cameras close idle connections with an unsolicited "408 Request Timeout",
 // which net/http logs; drop ours first. The connection is still reused for
 // the authenticated retry.
+const maxHTTPSnapshotBytes = 16 << 20
+
 var snapHTTP = &http.Client{Timeout: 6 * time.Second, Transport: snapTransport()}
 
 func snapTransport() *http.Transport {
@@ -47,9 +49,12 @@ func httpSnapshot(ctx context.Context, rawURL, user, pass string) ([]byte, error
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("snapshot http %d", resp.StatusCode)
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPSnapshotBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(b) > maxHTTPSnapshotBytes {
+		return nil, errors.New("snapshot exceeds 16 MiB")
 	}
 	if len(b) < 4 || b[0] != 0xFF || b[1] != 0xD8 {
 		return nil, errors.New("snapshot is not a JPEG")

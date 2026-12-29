@@ -29,18 +29,20 @@ type Manager struct {
 	ffmpeg string
 	probe  string
 
-	mu        sync.Mutex
-	online    map[string]bool
-	checked   map[string]time.Time
-	fails     map[string]int       // consecutive failed reachability checks
-	alive     map[string]time.Time // last proof of life from a running stream
-	snaps     map[string]snap
-	snapFails map[string]snap     // recent failures, served for snapErrTTL
-	keys      map[string]keyframe // last keyframe of running streams
-	inflight  map[string]*call
-	onChange  func(id string, online bool)
-	kick      chan struct{}
-	sem       chan struct{}
+	mu          sync.Mutex
+	online      map[string]bool
+	checked     map[string]time.Time
+	fails       map[string]int       // consecutive failed reachability checks
+	alive       map[string]time.Time // last proof of life from a running stream
+	snaps       map[string]snap
+	snapFails   map[string]snap     // recent failures, served for snapErrTTL
+	keys        map[string]keyframe // last keyframe of running streams
+	streamRefs  map[string]map[uint32]struct{}
+	inflight    map[string]*call
+	generations map[string]uint64
+	onChange    func(id string, online bool)
+	kick        chan struct{}
+	sem         chan struct{}
 
 	availMu sync.Mutex // guards the ffmpeg availability cache
 	availOK bool
@@ -57,9 +59,10 @@ type snap struct {
 // running stream; snapshots are decoded from it without opening another
 // RTSP session on the camera.
 type keyframe struct {
-	codec string
-	data  []byte
-	at    time.Time
+	codec    string
+	data     []byte
+	at       time.Time
+	streamID uint32
 }
 
 // keyframeMaxAge is how old a stream keyframe may be to serve a snapshot.
@@ -72,28 +75,49 @@ const keyframeMaxAge = 10 * time.Second
 const snapErrTTL = 10 * time.Second
 
 type call struct {
-	done chan struct{}
-	data []byte
-	err  error
+	done   chan struct{}
+	data   []byte
+	err    error
+	refs   int
+	cancel context.CancelFunc
+}
+
+const snapshotOperationTimeout = 20 * time.Second
+
+func (m *Manager) releaseSnapshotCall(c *call) {
+	var cancel context.CancelFunc
+	m.mu.Lock()
+	if c.refs > 0 {
+		c.refs--
+	}
+	if c.refs == 0 {
+		cancel = c.cancel
+	}
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 // New creates a manager.
 func New(store *config.Store) *Manager {
 	ff := ffmpegx.Resolve(store.Get().FFmpegPath)
 	return &Manager{
-		store:     store,
-		ffmpeg:    ff,
-		probe:     ffmpegx.Probe(ff),
-		online:    map[string]bool{},
-		checked:   map[string]time.Time{},
-		fails:     map[string]int{},
-		alive:     map[string]time.Time{},
-		snaps:     map[string]snap{},
-		snapFails: map[string]snap{},
-		keys:      map[string]keyframe{},
-		inflight:  map[string]*call{},
-		kick:      make(chan struct{}, 1),
-		sem:       make(chan struct{}, store.Get().SnapshotConcurrency),
+		store:       store,
+		ffmpeg:      ff,
+		probe:       ffmpegx.Probe(ff),
+		online:      map[string]bool{},
+		checked:     map[string]time.Time{},
+		fails:       map[string]int{},
+		alive:       map[string]time.Time{},
+		snaps:       map[string]snap{},
+		snapFails:   map[string]snap{},
+		keys:        map[string]keyframe{},
+		streamRefs:  map[string]map[uint32]struct{}{},
+		inflight:    map[string]*call{},
+		generations: map[string]uint64{},
+		kick:        make(chan struct{}, 1),
+		sem:         make(chan struct{}, store.Get().SnapshotConcurrency),
 	}
 }
 
@@ -212,17 +236,24 @@ func (m *Manager) checkAll(ctx context.Context) {
 			m.applyCheck(c, err == nil, err, false, interval)
 		}
 	}
-	// forget removed cameras
+	// forget removed cameras and retire their generation tombstones when safe
 	m.mu.Lock()
+	if m.generations == nil {
+		m.generations = map[string]uint64{}
+	}
 	ids := map[string]bool{}
 	for _, c := range cams {
 		ids[c.ID] = true
+		if _, ok := m.generations[c.ID]; !ok {
+			m.generations[c.ID] = 0
+		}
 	}
-	for id := range m.online {
+	for id := range m.generations {
 		if !ids[id] {
-			delete(m.online, id)
-			delete(m.fails, id)
-			delete(m.alive, id)
+			m.forgetLocked(id)
+			if !m.hasInflightLocked(id) {
+				delete(m.generations, id)
+			}
 		}
 	}
 	m.mu.Unlock()
@@ -260,6 +291,24 @@ func (m *Manager) applyCheck(c config.Camera, ok bool, err error, final bool, in
 
 func (m *Manager) setOnline(id string, ok bool) {
 	m.mu.Lock()
+	prev, known := m.online[id]
+	m.online[id] = ok
+	m.checked[id] = time.Now()
+	if ok {
+		m.fails[id] = 0
+	}
+	m.mu.Unlock()
+	if (!known || prev != ok) && m.onChange != nil {
+		m.onChange(id, ok)
+	}
+}
+
+func (m *Manager) setOnlineGeneration(id string, generation uint64, ok bool) {
+	m.mu.Lock()
+	if m.generations[id] != generation {
+		m.mu.Unlock()
+		return
+	}
 	prev, known := m.online[id]
 	m.online[id] = ok
 	m.checked[id] = time.Now()
@@ -434,12 +483,19 @@ func (m *Manager) Snapshot(ctx context.Context, id, profile string, maxAge time.
 	}
 	key := id + "/" + profile
 	m.mu.Lock()
+	generation := m.generations[id]
 	if s, ok := m.snaps[key]; ok && time.Since(s.at) < maxAge && s.err == nil {
 		m.mu.Unlock()
 		return s.data, nil
 	}
 	if c := m.inflight[key]; c != nil {
+		c.refs++
 		m.mu.Unlock()
+		var once sync.Once
+		release := func() { once.Do(func() { m.releaseSnapshotCall(c) }) }
+		stop := context.AfterFunc(ctx, release)
+		defer stop()
+		defer release()
 		select {
 		case <-c.done:
 			return c.data, c.err
@@ -451,9 +507,18 @@ func (m *Manager) Snapshot(ctx context.Context, id, profile string, maxAge time.
 		m.mu.Unlock()
 		return nil, f.err
 	}
-	c := &call{done: make(chan struct{})}
+	// The shared operation has its own bounded lifetime. Individual callers
+	// release their reference without cancelling the operation for others.
+	opCtx, opCancel := context.WithTimeout(context.WithoutCancel(ctx), snapshotOperationTimeout)
+	c := &call{done: make(chan struct{}), refs: 1, cancel: opCancel}
 	m.inflight[key] = c
 	m.mu.Unlock()
+	var once sync.Once
+	release := func() { once.Do(func() { m.releaseSnapshotCall(c) }) }
+	stop := context.AfterFunc(ctx, release)
+	defer stop()
+	defer release()
+	defer opCancel()
 
 	u, st := cam.StreamURL(profile)
 	maxW := 0 // sub: as is
@@ -467,31 +532,39 @@ func (m *Manager) Snapshot(ctx context.Context, id, profile string, maxAge time.
 	// 1. a stream of this camera is running: decode its last keyframe, no
 	// extra connection to the camera (many allow only a few RTSP sessions)
 	if kf, ok := m.freshKeyframe(key); ok {
-		c.data, c.err = m.decodeKeyframe(kf, maxW)
+		c.data, c.err = m.decodeKeyframe(opCtx, kf, maxW)
 	}
 	// 2. the camera's HTTP snapshot URL
 	if c.err != nil && st.SnapshotURL != "" {
-		hctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		hctx, cancel := context.WithTimeout(opCtx, 6*time.Second)
 		c.data, c.err = httpSnapshot(hctx, st.SnapshotURL, cam.Username, cam.Password)
 		cancel()
 	}
 	// 3. grab one frame over RTSP
 	if c.err != nil {
-		c.data, c.err = m.grab(u, maxW, st.Codec)
+		c.data, c.err = m.grab(opCtx, u, maxW, st.Codec)
 	}
 
+	_, exists := m.store.Camera(id)
 	m.mu.Lock()
 	delete(m.inflight, key)
-	if c.err == nil {
-		m.snaps[key] = snap{data: c.data, at: time.Now()}
-		delete(m.snapFails, key)
-	} else {
-		m.snapFails[key] = snap{at: time.Now(), err: c.err}
+	current := exists && m.generations[id] == generation
+	if current {
+		if c.err == nil {
+			m.snaps[key] = snap{data: c.data, at: time.Now()}
+			delete(m.snapFails, key)
+		} else {
+			m.snapFails[key] = snap{at: time.Now(), err: c.err}
+		}
+	}
+	if !exists && !m.hasInflightLocked(id) {
+		delete(m.generations, id)
 	}
 	m.mu.Unlock()
+	opCancel()
 	close(c.done)
-	if c.err == nil {
-		m.setOnline(id, true)
+	if c.err == nil && current {
+		m.setOnlineGeneration(id, generation, true)
 	}
 	return c.data, c.err
 }
@@ -499,13 +572,60 @@ func (m *Manager) Snapshot(ctx context.Context, id, profile string, maxAge time.
 // SetKeyframe records the latest keyframe of a running stream (Annex-B, with
 // parameter sets). It is copied at most every 2 seconds.
 func (m *Manager) SetKeyframe(id, profile, codec string, data []byte) {
+	m.setKeyframe(id, profile, 0, codec, data)
+}
+
+// SetKeyframeForStream records a keyframe with its stream ownership.
+func (m *Manager) SetKeyframeForStream(id, profile string, streamID uint32, codec string, data []byte) {
+	m.setKeyframe(id, profile, streamID, codec, data)
+}
+
+func (m *Manager) setKeyframe(id, profile string, streamID uint32, codec string, data []byte) {
 	key := id + "/" + profile
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.keys == nil {
+		m.keys = map[string]keyframe{}
+	}
 	if k, ok := m.keys[key]; ok && time.Since(k.at) < 2*time.Second {
 		return
 	}
-	m.keys[key] = keyframe{codec: codec, data: append([]byte(nil), data...), at: time.Now()}
+	m.keys[key] = keyframe{codec: codec, data: append([]byte(nil), data...), at: time.Now(), streamID: streamID}
+}
+
+// RegisterStream tracks an active upstream for a camera/profile pair.
+func (m *Manager) RegisterStream(id, profile string, streamID uint32) {
+	key := id + "/" + profile
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.streamRefs == nil {
+		m.streamRefs = map[string]map[uint32]struct{}{}
+	}
+	refs := m.streamRefs[key]
+	if refs == nil {
+		refs = map[uint32]struct{}{}
+		m.streamRefs[key] = refs
+	}
+	refs[streamID] = struct{}{}
+}
+
+// UnregisterStream clears a keyframe only after the last owning stream ends.
+func (m *Manager) UnregisterStream(id, profile string, streamID uint32) {
+	key := id + "/" + profile
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	refs := m.streamRefs[key]
+	if len(refs) > 0 {
+		delete(refs, streamID)
+		if len(refs) > 0 {
+			return
+		}
+		delete(m.streamRefs, key)
+	}
+	if k, ok := m.keys[key]; ok && k.streamID != 0 && k.streamID != streamID {
+		return
+	}
+	delete(m.keys, key)
 }
 
 // ClearKeyframe forgets the keyframe when the stream stops.
@@ -525,16 +645,36 @@ func (m *Manager) freshKeyframe(key string) (keyframe, bool) {
 	return k, true
 }
 
+func (m *Manager) acquireSem(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case m.sem <- struct{}{}:
+		// Cancellation and a ready send can be selectable together. Do not
+		// start a process after the caller has already been cancelled.
+		if err := ctx.Err(); err != nil {
+			<-m.sem
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // decodeKeyframe turns one keyframe into a JPEG with a local ffmpeg.
-func (m *Manager) decodeKeyframe(k keyframe, maxW int) ([]byte, error) {
+func (m *Manager) decodeKeyframe(ctx context.Context, k keyframe, maxW int) ([]byte, error) {
 	format := "h264"
 	if k.codec == protocol.CodecH265 {
 		format = "hevc"
 	}
-	m.sem <- struct{}{}
-	defer func() { <-m.sem }()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	if err := m.acquireSem(ctx); err != nil {
+		return nil, err
+	}
+	defer func() { <-m.sem }()
 	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-f", format, "-i", "pipe:0", "-frames:v", "1", "-an"}
 	if maxW > 0 {
 		args = append(args, "-vf", fmt.Sprintf("scale='min(%d,iw)':-2", maxW))
@@ -565,14 +705,16 @@ func (m *Manager) Pipeline() ffmpegx.Pipeline {
 // (main) H.265 frames are decoded on the GPU when one is available. The
 // outer timeout stays close to ffmpeg's own 8 s socket timeout so an
 // unreachable camera releases its snapshot slot quickly.
-func (m *Manager) grab(rtspURL string, maxW int, codec string) ([]byte, error) {
+func (m *Manager) grab(ctx context.Context, rtspURL string, maxW int, codec string) ([]byte, error) {
 	if rtspURL == "" {
 		return nil, errors.New("no stream url")
 	}
-	m.sem <- struct{}{}
-	defer func() { <-m.sem }()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	if err := m.acquireSem(ctx); err != nil {
+		return nil, err
+	}
+	defer func() { <-m.sem }()
 	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin"}
 	if maxW > 0 && codec == protocol.CodecH265 {
 		args = append(args, m.Pipeline().DecodeInputArgs()...)
@@ -595,10 +737,27 @@ func (m *Manager) grab(rtspURL string, maxW int, codec string) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-// Forget drops cached snapshots of a camera.
-func (m *Manager) Forget(id string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func (m *Manager) hasInflightLocked(id string) bool {
+	prefix := id + "/"
+	for key := range m.inflight {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// forgetLocked invalidates old operations and drops all per-camera state.
+// The generation tombstone is removed later when no old operation can finish.
+func (m *Manager) forgetLocked(id string) {
+	if m.generations == nil {
+		m.generations = map[string]uint64{}
+	}
+	m.generations[id]++
+	delete(m.online, id)
+	delete(m.checked, id)
+	delete(m.fails, id)
+	delete(m.alive, id)
 	for k := range m.snaps {
 		if strings.HasPrefix(k, id+"/") {
 			delete(m.snaps, k)
@@ -614,5 +773,20 @@ func (m *Manager) Forget(id string) {
 			delete(m.keys, k)
 		}
 	}
-	delete(m.online, id)
+	for k := range m.streamRefs {
+		if strings.HasPrefix(k, id+"/") {
+			delete(m.streamRefs, k)
+		}
+	}
+}
+
+// Forget drops cached snapshots of a camera.
+func (m *Manager) Forget(id string) {
+	_, exists := m.store.Camera(id)
+	m.mu.Lock()
+	m.forgetLocked(id)
+	if !exists && !m.hasInflightLocked(id) {
+		delete(m.generations, id)
+	}
+	m.mu.Unlock()
 }
