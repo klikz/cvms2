@@ -76,7 +76,8 @@ Goal: fix the correctness and lifecycle issues found in the client/server audit,
 - [x] Run a hub load smoke test (20 unique streams, 40 viewers) with queue, drop and memory observations.
 - [x] Run full network and transcoder load tests (6 WebSocket clients/6 streams/12 viewers plus 8 transcoder streams/16 viewers).
 - [x] Validate CPU H.264/H.265 synthetic pipelines.
-- [ ] Validate CUDA, VAAPI, QSV and D3D11VA plus live WebRTC/MSE/RTSP where hardware is available (CUDA remains blocked by GPU memory; VAAPI returned a driver error).
+- [x] Validate live MSE/fMP4 and RTSP H.264/H.265 output with real local peers.
+- [ ] Validate live WebRTC and CUDA, VAAPI, QSV and D3D11VA where hardware is available (CUDA remains blocked by GPU memory; VAAPI returned a driver error).
 - [x] Prepare a staged deployment runbook with backup, monitoring and rollback instructions.
 - [x] Perform an isolated local staged canary with alternate ports and temporary data directories.
 - [ ] Perform the production staged deployment.
@@ -95,6 +96,7 @@ Goal: fix the correctness and lifecycle issues found in the client/server audit,
 - Hardware validation: CPU H.264 and H.265 synthetic pipelines passed. CUDA failed because the GPU was nearly full (22986 MiB used by another process out of 24564 MiB); VAAPI failed with a driver error. QSV/D3D11VA and live-camera validation remain unavailable or unverified.
 - Deployment runbook saved at `docs/deployment-runbook.md`. An isolated local canary passed HTTP checks and clean SIGTERM shutdown; production deployment has not been performed.
 - Second implementation round: fake RTSP H.264/H.265, malformed-input and FFmpeg-start-failure integration tests; real WebSocket network load (6 clients/6 streams/12 viewers) and transcoder load (8 streams/16 viewers) passed with race detection. FFmpeg process accounting now decreases after `cmd.Wait`, and full client/server/shared tests, race tests and vet pass.
-- Hardware recheck: CUDA remains blocked by another process using 23952/24564 MiB; VAAPI remains unavailable and live WebRTC/MSE/RTSP output is not validated.
+- Hardware recheck: CUDA remains blocked by another process using 23952/24564 MiB; VAAPI remains unavailable. Live WebRTC output is not validated.
+- Third implementation round: live MSE/fMP4 integration passed with a real WebSocket/fMP4 peer and race detection; RTSP H.264/H.265 `TestPlay` and `TestDisconnect` passed with real RTP peers. Full server tests pass.
 - Small commits are used for each implementation round.
-- Remaining: CUDA/VAAPI/live-output validation and production staged deployment.
+- Remaining: live WebRTC, CUDA/VAAPI/QSV/D3D11VA validation and production staged deployment.
