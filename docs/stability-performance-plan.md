@@ -100,5 +100,6 @@ Goal: fix the correctness and lifecycle issues found in the client/server audit,
 - Hardware recheck: CUDA remains blocked by another process using 23952/24564 MiB; VAAPI remains unavailable.
 - Third implementation round: live MSE/fMP4 integration passed with a real WebSocket/fMP4 peer and race detection; RTSP H.264/H.265 `TestPlay` and `TestDisconnect` passed with real RTP peers. Full server tests pass.
 - Fourth implementation round: live WebRTC offer/answer and RTP packet delivery passed with a real Pion peer and race detection; full server tests pass.
+- Fifth implementation round: CUDA still fails with `CUDA_ERROR_OUT_OF_MEMORY`; VAAPI `nvidia`, `iHD` and `i965` driver attempts all fail to initialize. `docs/hardware-validation.md` records the evidence and exact re-test commands.
 - Small commits are used for each implementation round.
-- Remaining: CUDA/VAAPI/QSV/D3D11VA validation and production staged deployment.
+- Remaining: CUDA/VAAPI/QSV/D3D11VA validation (see `docs/hardware-validation.md`) and production staged deployment.
